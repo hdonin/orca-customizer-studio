@@ -1,0 +1,36 @@
+name: Publish to Orca Cloud
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run plugin self-test
+        run: |
+          python3 -m pip install --quiet numpy
+          python3 orca_customizer_studio_any.py
+      - name: Publish release to Orca Cloud (OIDC)
+        env:
+          PUBLISH_URL: ${{ vars.ORCA_CLOUD_PUBLISH_URL }}
+        run: |
+          if [ -z "$PUBLISH_URL" ]; then
+            echo "Set repository variable ORCA_CLOUD_PUBLISH_URL from Orca Cloud -> GitHub Publishing (OIDC)."
+            exit 1
+          fi
+          OIDC_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.orcaslicer.com" | jq -r '.value')
+          VERSION="${GITHUB_REF_NAME#v}"
+          curl -fS -X POST "$PUBLISH_URL" \
+            -H "Authorization: Bearer $OIDC_TOKEN" \
+            -F "version=$VERSION" \
+            -F "description=<orca-cloud.md" \
+            -F "files=@orca_customizer_studio_any.py"
