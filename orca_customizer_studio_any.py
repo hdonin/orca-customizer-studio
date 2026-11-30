@@ -3,12 +3,12 @@
 # dependencies = ["numpy"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
-# description = "100% offline parametric customizer for OrcaSlicer 2.5+ with real WYSIWYG geometry preview. Create multicolor .3MF & .STL Keychains (11 geometric shapes, Auto-Contour, Monogram+Name, Stand-Up 3D Initial with 0-360 deg name rotation, Articulated Flexi Print-in-Place, Paracord Letter Beads, Batch mode, Flush Face-Down & Snap-Fit No-AMS), Signs & Stamps, 3-Layer Cake Toppers, Hollow Channel Letters/Lightboxes with snap-fit diffuser lids, and scannable 3D QR Plaques. Supports 5 built-in fonts, custom .TTF upload, and .SVG icons."
+# description = "100% offline parametric customizer with live WYSIWYG preview & PNG/JPG/SVG image importer: Keychains & 3D Name Art, Signs & Stamps, Cake Topper Studio 2.0 (Hoops, Age+Name, Plaques, Character Upload), Cookie Cutter & Fondant Embosser Kits, Paper Embosser (Male+Female Dies), Channel Letters/Lightboxes, and 3D QR Plaques."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "2.0.0"
 # ///
 """
-Orca Customizer Studio — v1.0.0 (by sevenlabs3d)
+Orca Customizer Studio — v2.0.0 (by sevenlabs3d)
 
 100% Offline Parametric Customizer Studio for OrcaSlicer 2.5+.
 Pure Python + NumPy watertight multicolor multi-object .3MF & binary .STL engine with
@@ -37,7 +37,7 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "2.0.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -2006,6 +2006,139 @@ def _pack_box_preview(name: str, color: str, boxes: Sequence[Tuple[float, float,
 # =============================================================================
 # 7. Five Parametric Customizer Module Builders (With Real WYSIWYG Preview!)
 # =============================================================================
+
+def _mirror_shapes_x(shapes: Sequence[Shape2D]) -> List[Shape2D]:
+    """Mirror 2D shapes horizontally across X=0 while preserving valid CCW outer / CW hole winding."""
+    out: List[Shape2D] = []
+    for o, hs in shapes:
+        mo = [(-x, y) for x, y in reversed(o)]
+        mhs = [[(-x, y) for x, y in reversed(h)] for h in hs]
+        out.append((mo, mhs))
+    return out
+
+
+def decode_image_mask_to_shapes(
+    img_data: Any,
+    target_size_mm: float,
+    use_detail: bool = False,
+    fill_holes: bool = False,
+) -> List[Shape2D]:
+    """Convert a client-side bit-packed canvas binary mask (PNG/JPG/WebP/SVG) into centered 2D vector shapes."""
+    if not isinstance(img_data, dict):
+        return []
+    w = int(img_data.get("w", 0) or 0)
+    h = int(img_data.get("h", 0) or 0)
+    key = "detail_b64" if use_detail else "silhouette_b64"
+    b64 = str(img_data.get(key, "") or "")
+    if not b64 and use_detail:
+        b64 = str(img_data.get("silhouette_b64", "") or "")
+    if w < 8 or h < 8 or w > 220 or h > 220 or not b64:
+        return []
+    try:
+        raw = base64.b64decode(b64)
+        bits = np.unpackbits(np.frombuffer(raw, dtype=np.uint8))
+        if bits.size < w * h:
+            return []
+        mask = bits[: w * h].reshape((h, w)) > 0
+    except Exception:
+        return []
+    if not np.any(mask):
+        return []
+    # Flip Y so image top maps to +Y in 3D coordinates
+    mask = mask[::-1, :].copy()
+    if fill_holes:
+        mask = _fill_mask_holes(mask)
+    step = float(target_size_mm) / float(max(w, h))
+    x_min = -w * 0.5 * step
+    y_min = -h * 0.5 * step
+    raw_rings = _marching_squares_contours(mask, x_min, y_min, step)
+    if not raw_rings:
+        return []
+    tol = max(0.08, min(0.32, step * 0.42))
+    cleaned: List[List[Tuple[float, float]]] = []
+    for r in raw_rings:
+        sm = _chaikin_smooth(r, iterations=1)
+        sp = _rdp_simplify_ring(sm, tol=tol)
+        if len(sp) >= 3 and abs(_poly_signed_area(sp)) >= max(0.25, step * step * 1.2):
+            cleaned.append(sp)
+    shapes = classify_contours_with_holes(cleaned)
+    if not shapes:
+        return []
+    mnx, mny, mxx, mxy = _shapes_bounds(shapes)
+    cx = 0.5 * (mnx + mxx)
+    cy = 0.5 * (mny + mxy)
+    return _translate_shapes(shapes, -cx, -cy)
+
+
+
+def decode_raw_bitmask_to_shapes(
+    w: int, h: int, b64: str, target_size_mm: float, fill_holes: bool = False
+) -> List[Shape2D]:
+    """Decode a single bit-packed w x h mask into centered 2D vector shapes (preserving exact image coordinate frame)."""
+    if w < 8 or h < 8 or w > 240 or h > 240 or not b64:
+        return []
+    try:
+        raw = base64.b64decode(b64)
+        bits = np.unpackbits(np.frombuffer(raw, dtype=np.uint8))
+        if bits.size < w * h:
+            return []
+        mask = bits[: w * h].reshape((h, w)) > 0
+    except Exception:
+        return []
+    if not np.any(mask):
+        return []
+    mask = mask[::-1, :].copy()
+    if fill_holes:
+        mask = _fill_mask_holes(mask)
+    step = float(target_size_mm) / float(max(w, h))
+    x_min = -w * 0.5 * step
+    y_min = -h * 0.5 * step
+    raw_rings = _marching_squares_contours(mask, x_min, y_min, step)
+    if not raw_rings:
+        return []
+    tol = max(0.07, min(0.28, step * 0.38))
+    cleaned: List[List[Tuple[float, float]]] = []
+    for r in raw_rings:
+        sm = _chaikin_smooth(r, iterations=1)
+        sp = _rdp_simplify_ring(sm, tol=tol)
+        if len(sp) >= 3 and abs(_poly_signed_area(sp)) >= max(0.18, step * step * 0.9):
+            cleaned.append(sp)
+    return classify_contours_with_holes(cleaned)
+
+
+
+def _decode_single_custom_image(
+    img_entry: Any, target_size_mm: float, use_detail: bool = True
+) -> Tuple[List[Shape2D], List[Tuple[str, List[Shape2D]]], List[Shape2D]]:
+    """Decode one uploaded image into centered (silhouette, multicolor_layers, detail_shapes)."""
+    if not isinstance(img_entry, dict) or not img_entry.get("silhouette_b64"):
+        return [], [], []
+    ew = int(img_entry.get("w", 0) or 0)
+    eh = int(img_entry.get("h", 0) or 0)
+    sil_raw = decode_raw_bitmask_to_shapes(ew, eh, str(img_entry.get("silhouette_b64", "") or ""), target_size_mm, fill_holes=True)
+    if not sil_raw:
+        return [], [], []
+    sb = _shapes_bounds(sil_raw)
+    scx = 0.5 * (sb[0] + sb[2]); scy = 0.5 * (sb[1] + sb[3])
+    sil = _translate_shapes(sil_raw, -scx, -scy)
+    clayers: List[Tuple[str, List[Shape2D]]] = []
+    det: List[Shape2D] = []
+    raw_cl = img_entry.get("color_layers")
+    if isinstance(raw_cl, list) and raw_cl:
+        for cl in raw_cl[:6]:
+            if not isinstance(cl, dict):
+                continue
+            chx = str(cl.get("hex", "#1E293B") or "#1E293B")
+            csh = decode_raw_bitmask_to_shapes(ew, eh, str(cl.get("mask_b64", "") or ""), target_size_mm, fill_holes=False)
+            if csh:
+                clayers.append((chx, _translate_shapes(csh, -scx, -scy)))
+    elif use_detail and img_entry.get("detail_b64"):
+        det_raw = decode_raw_bitmask_to_shapes(ew, eh, str(img_entry.get("detail_b64", "") or ""), target_size_mm, fill_holes=False)
+        if det_raw:
+            det = _translate_shapes(det_raw, -scx, -scy)
+    return sil, clayers, det
+
+
 class CustomizerEngine:
     """Generates multicolor multi-object 3MF assemblies, STLs & exact WYSIWYG 2D vector previews."""
 
@@ -2038,21 +2171,45 @@ class CustomizerEngine:
         txt_shapes = _translate_shapes(txt_shapes, -tw * 0.5, -th * 0.5)
 
         icon_shapes: List[Shape2D] = []
+        img_sil_kc: List[Shape2D] = []
+        img_clayers_kc: List[Tuple[str, List[Shape2D]]] = []
+        img_det_kc: List[Shape2D] = []
+        custom_image = p.get("custom_image")
+        img_use_det = bool(p.get("img_use_detail", True))
         icon_sz = th * 0.90
-        if icon_name and icon_name != "none":
+        if isinstance(custom_image, dict) and custom_image.get("silhouette_b64"):
+            img_sz_kc = max(th * 1.45, 22.0)
+            img_sil_kc, img_clayers_kc, img_det_kc = _decode_single_custom_image(custom_image, img_sz_kc, use_detail=img_use_det)
+        elif icon_name and icon_name != "none":
             icon_shapes = make_builtin_icon_shapes(icon_name, icon_sz)
         elif custom_svg:
             icon_shapes = parse_svg_to_shapes(custom_svg, icon_sz)
 
-        if icon_shapes:
+        if img_sil_kc:
+            ib = _shapes_bounds(img_sil_kc)
+            iw_kc = max(8.0, ib[2] - ib[0]); ih_kc = max(8.0, ib[3] - ib[1])
+            if name_l1.strip() or line2.strip():
+                gap = 2.6
+                tot_w = iw_kc + gap + tw
+                txt_shapes = _translate_shapes(txt_shapes, tot_w * 0.5 - tw * 0.5, 0.0)
+                img_dx = -tot_w * 0.5 + iw_kc * 0.5
+                img_sil_kc = _translate_shapes(img_sil_kc, img_dx, 0.0)
+                img_clayers_kc = [(hx, _translate_shapes(shs, img_dx, 0.0)) for hx, shs in img_clayers_kc]
+                img_det_kc = _translate_shapes(img_det_kc, img_dx, 0.0)
+                content_w = tot_w
+            else:
+                content_w = iw_kc
+            content_h = max(th, ih_kc)
+        elif icon_shapes:
             gap = 2.4
             tot_w = icon_sz + gap + tw
             txt_shapes = _translate_shapes(txt_shapes, tot_w * 0.5 - tw * 0.5, 0.0)
             icon_shapes = _translate_shapes(icon_shapes, -tot_w * 0.5 + icon_sz * 0.5, 0.0)
             content_w = tot_w
+            content_h = th
         else:
             content_w = tw
-        content_h = th
+            content_h = th
 
         ring_r = hole_dia * 0.5
         ear_r = ring_r + 2.6
@@ -2065,7 +2222,7 @@ class CustomizerEngine:
         elif hole_pos == "top":
             hole_xy = (ring_ox, content_h * 0.5 + margin + ring_r + 0.6 + ring_oy)
 
-        all_fg = list(txt_shapes) + list(icon_shapes)
+        all_fg = list(txt_shapes) + list(icon_shapes) + list(img_sil_kc)
         if shape_mode == "contour":
             extra_c = [(hole_xy[0], hole_xy[1], ear_r)] if hole_xy else []
             extra_r: List[Tuple[float, float, float, float]] = []
@@ -2084,6 +2241,9 @@ class CustomizerEngine:
             sy = -(hole_dia + 3.0) * 0.42 if hole_pos == "top" else 0.0
             txt_shapes = _translate_shapes(txt_shapes, sx, sy)
             icon_shapes = _translate_shapes(icon_shapes, sx, sy)
+            img_sil_kc = _translate_shapes(img_sil_kc, sx, sy)
+            img_clayers_kc = [(hx, _translate_shapes(shs, sx, sy)) for hx, shs in img_clayers_kc]
+            img_det_kc = _translate_shapes(img_det_kc, sx, sy)
             if hole_pos == "left":
                 hole_xy = (-bw * 0.5 + margin * 0.5 + ring_r + 1.8 + ring_ox, ring_oy)
             elif hole_pos == "right":
@@ -2104,6 +2264,9 @@ class CustomizerEngine:
         base_with_hole = _translate_shapes(base_with_hole, dx, dy)
         txt_shapes = _translate_shapes(txt_shapes, dx, dy)
         icon_shapes = _translate_shapes(icon_shapes, dx, dy)
+        img_sil_kc = _translate_shapes(img_sil_kc, dx, dy)
+        img_clayers_kc = [(hx, _translate_shapes(shs, dx, dy)) for hx, shs in img_clayers_kc]
+        img_det_kc = _translate_shapes(img_det_kc, dx, dy)
 
         b_mnx, b_mny, b_mxx, b_mxy = _shapes_bounds(base_with_hole)
         w_mm = b_mxx - b_mnx; h_mm = b_mxy - b_mny
@@ -2123,30 +2286,44 @@ class CustomizerEngine:
         preview.append(_pack_preview_layer("Text", c_text, txt_shapes, (0.0, snap_off_y)))
         if icon_shapes:
             preview.append(_pack_preview_layer("Icon", c_accent, icon_shapes, (0.0, snap_off_y)))
+        if img_clayers_kc:
+            for ci, (hx, shs) in enumerate(img_clayers_kc, 1):
+                preview.append(_pack_preview_layer(f"Image_Color_{ci}", hx, shs, (0.0, snap_off_y)))
+        elif img_det_kc:
+            preview.append(_pack_preview_layer("Image_Art", c_text, img_det_kc, (0.0, snap_off_y)))
+        elif img_sil_kc:
+            preview.append(_pack_preview_layer("Image_Art", c_accent, img_sil_kc, (0.0, snap_off_y)))
 
         z_total = base_h if text_mode in ("flush", "snap_fit") else (base_h + text_h * (2.0 if double_sided else 1.0))
         if not build_3d:
             return [], preview, w_mm, h_mm, z_total
 
         mb_base = MeshBuilder(); mb_border = MeshBuilder(); mb_text = MeshBuilder(); mb_icon = MeshBuilder()
+        mb_img_parts: List[Tuple[str, MeshBuilder, str]] = []
+        kc_img_fg = [sh for _, shs in img_clayers_kc for sh in shs] + (list(img_det_kc) if not img_clayers_kc else []) + (list(img_sil_kc) if (not img_clayers_kc and not img_det_kc) else [])
         if text_mode in ("flush", "snap_fit"):
             inlay_d = min(base_h - 0.8, max(0.6, text_h))
             z_split = base_h - inlay_d
-            # Solid bottom backplate (0 .. z_split)
             for o, hs in base_with_hole:
                 mb_base.add_extruded_shape(o, hs, 0.0, z_split)
-            # Top recessed cavity layer (z_split .. base_h)
             clr = 0.18 if text_mode == "snap_fit" else 0.0
-            fg_all_t = list(txt_shapes) + list(icon_shapes)
+            fg_all_t = list(txt_shapes) + list(icon_shapes) + kc_img_fg
             recessed_top = boolean_subtract_shapes(base_with_hole, fg_all_t, cut_offset_mm=clr, step_mm=0.38)
             for o, hs in recessed_top:
                 mb_base.add_extruded_shape(o, hs, z_split, base_h)
-            # Text & Icon either flush at (z_split..base_h) or separate on Z=0 for Snap-Fit No-AMS
             zt0, zt1 = (0.0, inlay_d) if text_mode == "snap_fit" else (z_split, base_h)
             for o, hs in txt_shapes:
                 mb_text.add_extruded_shape(o, hs, zt0, zt1)
             for o, hs in icon_shapes:
                 mb_icon.add_extruded_shape(o, hs, zt0, zt1)
+            for ci, (hx, shs) in enumerate(img_clayers_kc, 1):
+                mbc = MeshBuilder()
+                for o, hs in shs: mbc.add_extruded_shape(o, hs, zt0, zt1)
+                if mbc.triangle_count() > 0: mb_img_parts.append((f"Keychain_Image_{ci}", mbc, hx))
+            if not img_clayers_kc and (img_det_kc or img_sil_kc):
+                mbc = MeshBuilder()
+                for o, hs in (img_det_kc if img_det_kc else img_sil_kc): mbc.add_extruded_shape(o, hs, zt0, zt1)
+                if mbc.triangle_count() > 0: mb_img_parts.append(("Keychain_Image", mbc, c_text if img_det_kc else c_accent))
         else:
             z0 = text_h if double_sided else 0.0
             z1 = z0 + base_h
@@ -2162,11 +2339,25 @@ class CustomizerEngine:
                 mb_icon.add_extruded_shape(o, hs, z1, z1 + text_h)
                 if double_sided:
                     mb_icon.add_extruded_shape(o, hs, 0.0, z0)
+            for ci, (hx, shs) in enumerate(img_clayers_kc, 1):
+                mbc = MeshBuilder()
+                for o, hs in shs:
+                    mbc.add_extruded_shape(o, hs, z1, z1 + text_h)
+                    if double_sided: mbc.add_extruded_shape(o, hs, 0.0, z0)
+                if mbc.triangle_count() > 0: mb_img_parts.append((f"Keychain_Image_{ci}", mbc, hx))
+            if not img_clayers_kc and (img_det_kc or img_sil_kc):
+                mbc = MeshBuilder()
+                for o, hs in (img_det_kc if img_det_kc else img_sil_kc):
+                    mbc.add_extruded_shape(o, hs, z1, z1 + text_h)
+                    if double_sided: mbc.add_extruded_shape(o, hs, 0.0, z0)
+                if mbc.triangle_count() > 0: mb_img_parts.append(("Keychain_Image", mbc, c_text if img_det_kc else c_accent))
 
         parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = [
             ("Keychain_Base", mb_base, c_base, (0.0, 0.0, 0.0)),
             ("Keychain_Text", mb_text, c_text, (0.0, snap_off_y, 0.0) if text_mode == "snap_fit" else (0.0, 0.0, 0.0)),
         ]
+        for pname_i, mbi, chxi in mb_img_parts:
+            parts.append((pname_i, mbi, chxi, (0.0, snap_off_y, 0.0) if text_mode == "snap_fit" else (0.0, 0.0, 0.0)))
         if mb_border.triangle_count() > 0:
             parts.append(("Keychain_Border", mb_border, c_accent, (0.0, 0.0, 0.0)))
         if mb_icon.triangle_count() > 0:
@@ -2441,8 +2632,11 @@ class CustomizerEngine:
 
         inner_w = width_mm - 2.0 * (border_w + 8.0)
         inner_h = height_mm - 2.0 * (border_w + 6.0)
-        icon_sz = min(inner_h * 0.78, 28.0) if (custom_svg or (icon_name and icon_name != "none")) else 0.0
-        avail_txt_w = inner_w - (icon_sz + 5.0 if icon_sz > 0 else 0.0)
+        custom_image = p.get("custom_image")
+        img_use_det = bool(p.get("img_use_detail", True))
+        has_img = isinstance(custom_image, dict) and bool(custom_image.get("silhouette_b64"))
+        icon_sz = min(inner_h * 0.84, 38.0) if has_img else (min(inner_h * 0.78, 28.0) if (custom_svg or (icon_name and icon_name != "none")) else 0.0)
+        avail_txt_w = inner_w - (icon_sz + 6.0 if icon_sz > 0 else 0.0)
 
         target_fh = inner_h * (0.42 if line2.strip() else 0.66)
         txt_shapes, tw, th = layout_multiline_text(line1, line2, target_fh, font_style, custom_ttf)
@@ -2453,7 +2647,24 @@ class CustomizerEngine:
         txt_shapes = _translate_shapes(txt_shapes, -tw * 0.5, -th * 0.5)
 
         icon_shapes: List[Shape2D] = []
-        if icon_sz > 0:
+        img_clayers_sg: List[Tuple[str, List[Shape2D]]] = []
+        img_det_sg: List[Shape2D] = []
+        if has_img:
+            img_sil_sg, img_clayers_sg, img_det_sg = _decode_single_custom_image(custom_image, icon_sz, use_detail=img_use_det)
+            if sign_type == "stamp":
+                img_clayers_sg = []
+                if not img_det_sg:
+                    img_det_sg = img_sil_sg
+            if img_sil_sg:
+                ib = _shapes_bounds(img_sil_sg)
+                iw_sg = max(8.0, ib[2] - ib[0])
+                if line1.strip() or line2.strip():
+                    tot = iw_sg + 6.0 + tw
+                    txt_shapes = _translate_shapes(txt_shapes, tot * 0.5 - tw * 0.5, 0.0)
+                    dx_i = -tot * 0.5 + iw_sg * 0.5
+                    img_clayers_sg = [(hx, _translate_shapes(shs, dx_i, 0.0)) for hx, shs in img_clayers_sg]
+                    img_det_sg = _translate_shapes(img_det_sg, dx_i, 0.0)
+        elif icon_sz > 0:
             icon_shapes = make_builtin_icon_shapes(icon_name, icon_sz) if (icon_name and icon_name != "none") else parse_svg_to_shapes(custom_svg, icon_sz)
             if icon_shapes:
                 tot = icon_sz + 5.0 + tw
@@ -2462,8 +2673,9 @@ class CustomizerEngine:
 
         # Rubber/TPU Stamp mode automatically mirrors text & icon along X!
         if sign_type == "stamp":
-            txt_shapes = _scale_shapes(txt_shapes, -1.0, 1.0)
-            icon_shapes = _scale_shapes(icon_shapes, -1.0, 1.0)
+            txt_shapes = _mirror_shapes_x(txt_shapes)
+            icon_shapes = _mirror_shapes_x(icon_shapes)
+            img_det_sg = _mirror_shapes_x(img_det_sg)
 
         outer = make_named_shape_ring(sign_shape, width_mm, height_mm, 5.5)
         holes_thru: List[List[Tuple[float, float]]] = []
@@ -2489,6 +2701,11 @@ class CustomizerEngine:
         preview.append(_pack_preview_layer("Sign_Text", c_text, txt_shapes))
         if icon_shapes:
             preview.append(_pack_preview_layer("Sign_Icon", c_accent, icon_shapes))
+        if img_clayers_sg:
+            for ci, (hx, shs) in enumerate(img_clayers_sg, 1):
+                preview.append(_pack_preview_layer(f"Sign_Logo_{ci}", hx, shs))
+        elif img_det_sg:
+            preview.append(_pack_preview_layer("Sign_Logo", c_accent, img_det_sg))
 
         ob = _shapes_bounds([(outer, [])])
         w_real = ob[2] - ob[0]; h_real = ob[3] - ob[1]
@@ -2532,6 +2749,14 @@ class CustomizerEngine:
             parts.append(("Sign_Border", mb_border, c_accent, (0.0, 0.0, 0.0)))
         if mb_icon.triangle_count() > 0:
             parts.append(("Sign_Icon", mb_icon, c_accent, (0.0, 0.0, 0.0)))
+        for ci, (hx, shs) in enumerate(img_clayers_sg, 1):
+            mbc = MeshBuilder()
+            for o, hs in shs: mbc.add_extruded_shape(o, hs, base_h, base_h + text_h)
+            if mbc.triangle_count() > 0: parts.append((f"Sign_Logo_{ci}", mbc, hx, (0.0, 0.0, 0.0)))
+        if not img_clayers_sg and img_det_sg:
+            mbc = MeshBuilder()
+            for o, hs in img_det_sg: mbc.add_extruded_shape(o, hs, base_h, base_h + text_h)
+            if mbc.triangle_count() > 0: parts.append(("Sign_Logo", mbc, c_accent, (0.0, 0.0, 0.0)))
         if sign_type == "stamp":
             parts.append(("Stamp_Handle", mb_handle, c_accent, (w_real + 10.0, 0.0, 0.0)))
 
@@ -2540,12 +2765,17 @@ class CustomizerEngine:
 
     @staticmethod
     def build_cake_topper(p: Dict[str, Any], build_3d: bool = True) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any], List[Dict[str, Any]]]:
-        line1 = str(p.get("line1", "Parabéns"))
+        line1 = str(p.get("line1", "Happy B-Day"))
         line2 = str(p.get("line2", "Ana"))
+        ct_style = str(p.get("ct_style", "layered"))
+        ct_age = str(p.get("ct_age", "15"))[:6].strip() or "15"
+        ct_plaque_shape = str(p.get("ct_plaque_shape", "cloud"))
         font_style = str(p.get("font_style", "script"))
         custom_ttf = str(p.get("custom_ttf_b64", ""))
         icon_name = str(p.get("icon_name", "crown"))
         custom_svg = str(p.get("custom_svg", ""))
+        img_size_default = max(20.0, min(140.0, float(p.get("img_size_mm", 52.0))))
+        img_use_detail_default = bool(p.get("img_use_detail", True))
         font_h = max(12.0, min(48.0, float(p.get("font_height_mm", 22.0))))
         outline_mm = max(2.2, min(8.0, float(p.get("outline_mm", 4.0))))
         base_h = max(1.8, min(5.0, float(p.get("base_thickness_mm", 2.4))))
@@ -2558,25 +2788,232 @@ class CustomizerEngine:
         c_text = str(p.get("color_text", "#EC4899"))
         c_accent = str(p.get("color_accent", "#F59E0B"))
 
+        # Normalize uploaded images list (supports multiple characters OR legacy single custom_image)
+        raw_imgs = p.get("custom_images")
+        img_entries: List[Dict[str, Any]] = []
+        if isinstance(raw_imgs, list) and raw_imgs:
+            for item in raw_imgs[:6]:
+                if isinstance(item, dict) and item.get("silhouette_b64"):
+                    img_entries.append(item)
+        elif isinstance(p.get("custom_image"), dict) and p["custom_image"].get("silhouette_b64"):
+            img_entries.append(p["custom_image"])
+
         txt_shapes, tw, th = layout_multiline_text(line1, line2, font_h, font_style, custom_ttf)
         txt_shapes = _translate_shapes(txt_shapes, -tw * 0.5, 0.0)
-        icon_shapes: List[Shape2D] = []
-        if icon_name and icon_name != "none":
-            icon_shapes = make_builtin_icon_shapes(icon_name, font_h * 0.95)
-        elif custom_svg:
-            icon_shapes = parse_svg_to_shapes(custom_svg, font_h * 0.95)
-        if icon_shapes:
-            icon_shapes = _translate_shapes(icon_shapes, 0.0, th + font_h * 0.24)
 
-        all_fg = list(txt_shapes) + list(icon_shapes)
-        outer_back = compute_offset_shapes(all_fg, outline_mm, step_mm=0.45, fill_holes=True, smooth_closing_mm=3.2)
-        mid_outline = compute_offset_shapes(all_fg, outline_mm * 0.45, step_mm=0.45, fill_holes=True, smooth_closing_mm=1.8)
+        icon_shapes: List[Shape2D] = []
+        if not img_entries:
+            if icon_name and icon_name != "none":
+                icon_shapes = make_builtin_icon_shapes(icon_name, font_h * 0.95)
+            elif custom_svg:
+                icon_shapes = parse_svg_to_shapes(custom_svg, font_h * 0.95)
+
+        img_color_groups: Dict[str, List[Shape2D]] = {}
+
+        def _place_uploaded_images(
+            ref_min_x: float, ref_max_x: float, ref_min_y: float, ref_max_y: float, default_gap: float = 1.0
+        ) -> Tuple[List[Shape2D], List[Shape2D]]:
+            all_sil: List[Shape2D] = []
+            all_det: List[Shape2D] = []
+            ref_w = max(20.0, ref_max_x - ref_min_x)
+            ref_cx = 0.5 * (ref_min_x + ref_max_x)
+            ref_cy = 0.5 * (ref_min_y + ref_max_y)
+            n_imgs = len(img_entries)
+            for idx, entry in enumerate(img_entries):
+                sz = max(16.0, min(140.0, float(entry.get("size_mm", img_size_default) or img_size_default)))
+                use_det = bool(entry.get("use_detail", img_use_detail_default))
+                ang = float(entry.get("angle_deg", 0.0) or 0.0)
+                ox = float(entry.get("offset_x", 0.0) or 0.0)
+                oy = float(entry.get("offset_y", 0.0) or 0.0)
+                preset = str(entry.get("pos_preset", "") or "")
+                if not preset:
+                    if n_imgs == 1:
+                        preset = "top_center"
+                    elif n_imgs == 2:
+                        preset = "top_left" if idx == 0 else "top_right"
+                    elif n_imgs == 3:
+                        preset = ("top_left", "top_center", "top_right")[idx]
+                    else:
+                        preset = ("top_left", "top_center", "top_right", "left", "right", "bottom_center")[idx % 6]
+
+                ew = int(entry.get("w", 0) or 0)
+                eh = int(entry.get("h", 0) or 0)
+                sil_raw = decode_raw_bitmask_to_shapes(ew, eh, str(entry.get("silhouette_b64", "") or ""), sz, fill_holes=True)
+                if not sil_raw:
+                    continue
+                # Shared center offset from silhouette so every color layer aligns to 0.00 mm!
+                sb = _shapes_bounds(sil_raw)
+                scx = 0.5 * (sb[0] + sb[2]); scy = 0.5 * (sb[1] + sb[3])
+                sil = _translate_shapes(sil_raw, -scx, -scy)
+
+                # Decode either true multicolor layers OR single-color detail layer
+                c_layers_raw = entry.get("color_layers")
+                decoded_clayers: List[Tuple[str, List[Shape2D]]] = []
+                det: List[Shape2D] = []
+                if isinstance(c_layers_raw, list) and c_layers_raw:
+                    for cl in c_layers_raw[:6]:
+                        if not isinstance(cl, dict):
+                            continue
+                        chx = str(cl.get("hex", "#1E293B") or "#1E293B")
+                        cb64 = str(cl.get("mask_b64", "") or "")
+                        csh = decode_raw_bitmask_to_shapes(ew, eh, cb64, sz, fill_holes=False)
+                        if csh:
+                            csh = _translate_shapes(csh, -scx, -scy)
+                            decoded_clayers.append((chx, csh))
+                elif use_det and entry.get("detail_b64"):
+                    det_raw = decode_raw_bitmask_to_shapes(ew, eh, str(entry.get("detail_b64", "") or ""), sz, fill_holes=False)
+                    if det_raw:
+                        det = _translate_shapes(det_raw, -scx, -scy)
+
+                if abs(ang) > 0.5:
+                    sil = _rotate_shapes(sil, ang)
+                    if det:
+                        det = _rotate_shapes(det, ang)
+                    if decoded_clayers:
+                        decoded_clayers = [(hx, _rotate_shapes(shs, ang)) for hx, shs in decoded_clayers]
+
+                ib = _shapes_bounds(sil)
+                iw = max(4.0, ib[2] - ib[0])
+                ih = max(4.0, ib[3] - ib[1])
+
+                if preset == "top_left":
+                    px = ref_cx - max(ref_w * 0.36, iw * 0.52)
+                    py = ref_max_y + ih * 0.40 + default_gap
+                elif preset == "top_right":
+                    px = ref_cx + max(ref_w * 0.36, iw * 0.52)
+                    py = ref_max_y + ih * 0.40 + default_gap
+                elif preset == "left":
+                    px = ref_min_x - iw * 0.36
+                    py = ref_cy
+                elif preset == "right":
+                    px = ref_max_x + iw * 0.36
+                    py = ref_cy
+                elif preset == "bottom_center":
+                    px = ref_cx
+                    py = ref_min_y - ih * 0.42 - 1.0
+                elif preset == "center":
+                    px = ref_cx
+                    py = ref_cy
+                else:
+                    px = ref_cx
+                    py = ref_max_y + ih * 0.44 + default_gap
+
+                px += ox
+                py += oy
+                all_sil.extend(_translate_shapes(sil, px, py))
+                if decoded_clayers:
+                    for hx, shs in decoded_clayers:
+                        img_color_groups.setdefault(hx, []).extend(_translate_shapes(shs, px, py))
+                elif det:
+                    all_det.extend(_translate_shapes(det, px, py))
+            return all_sil, all_det
+
+        extra_back: List[Shape2D] = []
+        accent_shapes: List[Shape2D] = []
+        img_sil_shapes: List[Shape2D] = []
+        img_det_shapes: List[Shape2D] = []
+
+        if ct_style == "age_banner":
+            age_h = max(font_h * 1.95, 38.0)
+            age_shapes, aw, ah = layout_multiline_text(ct_age, "", age_h, "heavy", custom_ttf)
+            age_shapes = _translate_shapes(age_shapes, -aw * 0.5, th * 0.55)
+            accent_shapes.extend(age_shapes)
+            ref_b = _shapes_bounds(list(txt_shapes) + list(accent_shapes))
+            if img_entries:
+                img_sil_shapes, img_det_shapes = _place_uploaded_images(ref_b[0], ref_b[2], ref_b[1], ref_b[3], default_gap=-2.0)
+            elif icon_shapes:
+                ic_b = _shapes_bounds(icon_shapes)
+                icon_shapes = _translate_shapes(icon_shapes, 0.0, ref_b[3] + (ic_b[3] - ic_b[1]) * 0.36)
+            all_fg = list(txt_shapes) + list(accent_shapes) + list(icon_shapes) + list(img_sil_shapes)
+            outer_back = compute_offset_shapes(all_fg, outline_mm, step_mm=0.45, fill_holes=True, smooth_closing_mm=3.8)
+            mid_outline = compute_offset_shapes(list(txt_shapes) + list(accent_shapes), outline_mm * 0.45, step_mm=0.45, fill_holes=True, smooth_closing_mm=2.0)
+
+        elif ct_style in ("hoop_circle", "hoop_hex"):
+            tb = _shapes_bounds(txt_shapes)
+            t_cy = 0.5 * (tb[1] + tb[3])
+            txt_shapes = _translate_shapes(txt_shapes, 0.0, -t_cy)
+            r_out = max(tw * 0.49 + outline_mm, (tb[3] - tb[1]) * 0.65 + 14.0, 46.0)
+            ring_w = max(5.4, outline_mm * 1.45)
+            bridge_hw = max(2.8, outline_mm * 0.72)
+            extra_back.append((make_rounded_rect_ring(-(r_out - ring_w * 0.35), -bridge_hw, r_out - ring_w * 0.35, bridge_hw, 1.5), []))
+            if ct_style == "hoop_circle":
+                o_ring = make_circle_ring(0.0, 0.0, r_out, segments=72)
+                i_ring = make_circle_ring(0.0, 0.0, max(12.0, r_out - ring_w), segments=64)
+            else:
+                o_ring = make_hexagon_ring(r_out * 2.0, r_out * 1.92)
+                i_ring = make_hexagon_ring(max(24.0, (r_out - ring_w) * 2.0), max(22.0, (r_out - ring_w) * 1.92))
+            hoop_shape: Shape2D = (o_ring, [list(reversed(i_ring))])
+            extra_back.append(hoop_shape)
+            accent_shapes.append(hoop_shape)
+            if img_entries:
+                img_sil_shapes, img_det_shapes = _place_uploaded_images(-r_out * 0.85, r_out * 0.85, -r_out * 0.85, r_out - ring_w * 0.65, default_gap=-2.0)
+            elif icon_shapes:
+                ic_b = _shapes_bounds(icon_shapes)
+                icon_shapes = _translate_shapes(icon_shapes, 0.0, r_out + (ic_b[3] - ic_b[1]) * 0.25 - ring_w * 0.5)
+            txt_back = compute_offset_shapes(list(txt_shapes) + list(icon_shapes) + list(img_sil_shapes), outline_mm, step_mm=0.45, fill_holes=True, smooth_closing_mm=3.2)
+            outer_back = compute_offset_shapes(txt_back + extra_back, 0.15, step_mm=0.45, fill_holes=False)
+            mid_outline = compute_offset_shapes(txt_shapes, outline_mm * 0.42, step_mm=0.45, fill_holes=True, smooth_closing_mm=1.6)
+
+        elif ct_style == "plaque":
+            tb = _shapes_bounds(txt_shapes)
+            if img_entries:
+                img_sil_shapes, img_det_shapes = _place_uploaded_images(tb[0], tb[2], tb[1], tb[3], default_gap=2.5)
+            elif icon_shapes:
+                icon_shapes = _translate_shapes(icon_shapes, 0.0, th + font_h * 0.30)
+            all_fg = list(txt_shapes) + list(icon_shapes) + list(img_sil_shapes)
+            fb = _shapes_bounds(all_fg)
+            fcx = 0.5 * (fb[0] + fb[2])
+            fcy = 0.5 * (fb[1] + fb[3])
+            pw = max(66.0, (fb[2] - fb[0]) + outline_mm * 6.5 + 22.0)
+            ph = max(52.0, (fb[3] - fb[1]) + outline_mm * 6.5 + 22.0)
+            p_ring = make_named_shape_ring(ct_plaque_shape, pw, ph, corner_r=10.0)
+            p_shape: Shape2D = ([(x + fcx, y + fcy) for x, y in p_ring], [])
+            outer_back = [p_shape]
+            rim_in = compute_offset_shapes(outer_back, -max(2.2, outline_mm * 0.55), step_mm=0.45, fill_holes=True)
+            if rim_in:
+                accent_shapes.extend(boolean_subtract_shapes(outer_back, rim_in, 0.0, 0.45))
+            mid_outline = compute_offset_shapes(txt_shapes, outline_mm * 0.38, step_mm=0.45, fill_holes=True, smooth_closing_mm=1.6)
+
+        else:
+            tb = _shapes_bounds(txt_shapes)
+            if img_entries:
+                img_sil_shapes, img_det_shapes = _place_uploaded_images(tb[0], tb[2], tb[1], tb[3], default_gap=0.5)
+            elif icon_shapes:
+                icon_shapes = _translate_shapes(icon_shapes, 0.0, th + font_h * 0.24)
+            all_fg = list(txt_shapes) + list(icon_shapes) + list(img_sil_shapes)
+            outer_back = compute_offset_shapes(all_fg, outline_mm, step_mm=0.45, fill_holes=True, smooth_closing_mm=3.8)
+            mid_outline = compute_offset_shapes(list(txt_shapes) + list(icon_shapes), outline_mm * 0.45, step_mm=0.45, fill_holes=True, smooth_closing_mm=1.8)
 
         b_mnx, b_mny, b_mxx, b_mxy = _shapes_bounds(outer_back)
-        back_pts = [(x, y) for o, _ in outer_back for x, y in o]
-        # Anchor stakes strictly into the bottom line (Line 2 when 2 lines exist, Line 1 when 1 line)
-        band_h = (outline_mm + font_h * 0.22) if line2.strip() else (b_mxy - b_mny)
-        bot_pts = [(x, y) for x, y in back_pts if y <= b_mny + band_h]
+
+        def _vertical_intervals_in_back(qx: float) -> List[Tuple[float, float]]:
+            """Exact vertical raycast at x=qx against outer_back; returns solid [y0, y1] spans."""
+            spans: List[Tuple[float, float]] = []
+            for o, hs in outer_back:
+                ys: List[float] = []
+                n = len(o)
+                for i in range(n):
+                    x1, y1 = o[i]; x2, y2 = o[(i + 1) % n]
+                    if (x1 <= qx < x2) or (x2 <= qx < x1):
+                        t = (qx - x1) / (x2 - x1)
+                        ys.append(y1 + t * (y2 - y1))
+                ys.sort()
+                for j in range(0, len(ys) - 1, 2):
+                    if ys[j + 1] - ys[j] >= 2.0:
+                        spans.append((ys[j], ys[j + 1]))
+            spans.sort()
+            return spans
+
+        # Anchor horizontal stake span strictly to core text/hoop/plaque (never stretched out by rotated side images!)
+        if ct_style in ("hoop_circle", "hoop_hex", "plaque"):
+            core_pts = [(x, y) for o, _ in outer_back for x, y in o]
+            c_mny = b_mny
+            band_h = max(14.0, (b_mxy - b_mny) * 0.22)
+        else:
+            core_pts = [(x, y) for o, _ in txt_shapes for x, y in o]
+            c_mny = min((y for _, y in core_pts), default=b_mny)
+            band_h = (font_h * 0.65) if line2.strip() else max(18.0, (max((y for _, y in core_pts), default=c_mny + 20.0) - c_mny))
+        bot_pts = [(x, y) for x, y in core_pts if y <= c_mny + band_h]
         if bot_pts:
             bot_mnx = min(x for x, _ in bot_pts)
             bot_mxx = max(x for x, _ in bot_pts)
@@ -2593,13 +3030,29 @@ class CustomizerEngine:
 
         y_tip = b_mny - stake_len
         stake_shapes: List[Shape2D] = []
+        hw = 2.8
         for sx in stake_xs:
-            near_ys = [y for x, y in bot_pts if abs(x - sx) <= max(8.0, bot_span * 0.16)]
-            if near_ys:
-                y_anchor = min(near_ys) + max(6.0, min(12.0, band_h * 0.45))
+            # Verify vertical hit across full stake shoulder width; if missed, snap to nearest solid X
+            spans = _vertical_intervals_in_back(sx)
+            if not spans:
+                best_x, best_d, best_sp = sx, float("inf"), []
+                for step_i in range(1, 60):
+                    for sgn in (-1.0, 1.0):
+                        cand_x = sx + sgn * step_i * 2.0
+                        cand_sp = _vertical_intervals_in_back(cand_x)
+                        if cand_sp and abs(cand_x - sx) < best_d:
+                            best_x, best_d, best_sp = cand_x, abs(cand_x - sx), cand_sp
+                            break
+                    if best_sp:
+                        break
+                sx, spans = best_x, best_sp
+            if spans:
+                # Choose the lowest solid vertical span at sx and embed stake solidly inside it
+                y_enter, y_exit = spans[0]
+                span_h = y_exit - y_enter
+                y_anchor = y_enter + min(8.5, max(3.5, span_h * 0.50))
             else:
-                y_anchor = b_mny + max(6.0, band_h * 0.45)
-            hw = 2.8
+                y_anchor = b_mny + 6.0
             stake_shapes.append(([
                 (sx - hw * 1.35, y_anchor), (sx + hw * 1.35, y_anchor),
                 (sx + hw * 0.85, y_tip + 10.0), (sx, y_tip), (sx - hw * 0.85, y_tip + 10.0),
@@ -2607,11 +3060,21 @@ class CustomizerEngine:
 
         preview = [
             _pack_preview_layer("Base_And_Stakes", c_base, outer_back + stake_shapes),
-            _pack_preview_layer("Mid_Outline", c_accent, mid_outline),
-            _pack_preview_layer("Topper_Text", c_text, txt_shapes),
         ]
+        if mid_outline:
+            preview.append(_pack_preview_layer("Mid_Outline", c_accent, mid_outline))
+        if accent_shapes:
+            preview.append(_pack_preview_layer("Topper_Accent", c_accent, accent_shapes))
+        preview.append(_pack_preview_layer("Topper_Text", c_text, txt_shapes))
         if icon_shapes:
             preview.append(_pack_preview_layer("Topper_Icon", c_accent, icon_shapes))
+        if img_color_groups:
+            for ci, (hx, shs) in enumerate(img_color_groups.items(), 1):
+                preview.append(_pack_preview_layer(f"Character_Color_{ci}", hx, shs))
+        if img_det_shapes:
+            preview.append(_pack_preview_layer("Topper_Image_Detail", c_text, img_det_shapes))
+        elif img_sil_shapes and not img_color_groups:
+            preview.append(_pack_preview_layer("Topper_Image", c_accent, img_sil_shapes))
 
         full_b = _shapes_bounds(outer_back + stake_shapes)
         w_mm = full_b[2] - full_b[0]; h_mm = full_b[3] - full_b[1]
@@ -2620,28 +3083,48 @@ class CustomizerEngine:
         if not build_3d:
             return [], {"width_mm": round(w_mm, 1), "height_mm": round(h_mm, 1), "depth_mm": round(z_tot, 1), "parts_count": len(preview), "triangles": 0}, preview
 
-        mb_base = MeshBuilder(); mb_mid = MeshBuilder(); mb_txt = MeshBuilder(); mb_ic = MeshBuilder()
+        mb_base = MeshBuilder(); mb_mid = MeshBuilder(); mb_txt = MeshBuilder(); mb_ic = MeshBuilder(); mb_img = MeshBuilder()
+        mb_color_parts: List[Tuple[str, MeshBuilder, str]] = []
+        all_img_color_shs = [sh for shs in img_color_groups.values() for sh in shs]
+        top_fg = list(txt_shapes) + list(icon_shapes) + list(accent_shapes) + all_img_color_shs + (list(img_det_shapes) if img_det_shapes else (list(img_sil_shapes) if not img_color_groups else []))
         if face_down:
-            # Uniform-height flat topper for holographic/textured plates (0.6 mm color layer flush!)
             inlay = min(0.8, base_h - 1.0)
             for o, hs in outer_back + stake_shapes:
                 mb_base.add_extruded_shape(o, hs, 0.0, base_h - inlay)
-            top_base = boolean_subtract_shapes(outer_back + stake_shapes, all_fg, 0.0, 0.45)
+            top_base = boolean_subtract_shapes(outer_back + stake_shapes, top_fg, 0.0, 0.45)
             for o, hs in top_base:
                 mb_base.add_extruded_shape(o, hs, base_h - inlay, base_h)
             for o, hs in txt_shapes:
                 mb_txt.add_extruded_shape(o, hs, base_h - inlay, base_h)
-            for o, hs in icon_shapes:
+            for o, hs in list(icon_shapes) + list(accent_shapes):
                 mb_ic.add_extruded_shape(o, hs, base_h - inlay, base_h)
+            for ci, (hx, shs) in enumerate(img_color_groups.items(), 1):
+                mbc = MeshBuilder()
+                for o, hs in shs:
+                    mbc.add_extruded_shape(o, hs, base_h - inlay, base_h)
+                if mbc.triangle_count() > 0:
+                    mb_color_parts.append((f"Character_Color_{ci}_{hx.lstrip('#')}", mbc, hx))
+            if img_det_shapes or (img_sil_shapes and not img_color_groups):
+                for o, hs in (img_det_shapes if img_det_shapes else img_sil_shapes):
+                    mb_img.add_extruded_shape(o, hs, base_h - inlay, base_h)
         else:
             for o, hs in outer_back + stake_shapes:
                 mb_base.add_extruded_shape(o, hs, 0.0, base_h)
             for o, hs in mid_outline:
                 mb_mid.add_extruded_shape(o, hs, base_h, base_h + text_h * 0.45)
+            for o, hs in list(icon_shapes) + list(accent_shapes):
+                mb_ic.add_extruded_shape(o, hs, base_h, base_h + text_h * 1.05)
             for o, hs in txt_shapes:
                 mb_txt.add_extruded_shape(o, hs, base_h + text_h * 0.45, base_h + text_h * 1.4)
-            for o, hs in icon_shapes:
-                mb_ic.add_extruded_shape(o, hs, base_h + text_h * 0.45, base_h + text_h * 1.4)
+            for ci, (hx, shs) in enumerate(img_color_groups.items(), 1):
+                mbc = MeshBuilder()
+                for o, hs in shs:
+                    mbc.add_extruded_shape(o, hs, base_h, base_h + text_h * 0.95)
+                if mbc.triangle_count() > 0:
+                    mb_color_parts.append((f"Character_Color_{ci}_{hx.lstrip('#')}", mbc, hx))
+            if img_det_shapes or (img_sil_shapes and not img_color_groups):
+                for o, hs in (img_det_shapes if img_det_shapes else img_sil_shapes):
+                    mb_img.add_extruded_shape(o, hs, base_h, base_h + text_h * 1.25)
 
         parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = [
             ("Topper_Base_And_Stakes", mb_base, c_base, (0.0, 0.0, 0.0)),
@@ -2650,7 +3133,11 @@ class CustomizerEngine:
         if mb_mid.triangle_count() > 0:
             parts.append(("Topper_Outline", mb_mid, c_accent, (0.0, 0.0, 0.0)))
         if mb_ic.triangle_count() > 0:
-            parts.append(("Topper_Icon", mb_ic, c_accent, (0.0, 0.0, 0.0)))
+            parts.append(("Topper_Accent_Icon", mb_ic, c_accent, (0.0, 0.0, 0.0)))
+        for cname, mbc, chx in mb_color_parts:
+            parts.append((cname, mbc, chx, (0.0, 0.0, 0.0)))
+        if mb_img.triangle_count() > 0:
+            parts.append(("Topper_Character_Art", mb_img, c_text if img_det_shapes else c_accent, (0.0, 0.0, 0.0)))
 
         meta = {"width_mm": round(w_mm, 1), "height_mm": round(h_mm, 1), "depth_mm": round(z_tot, 1), "parts_count": len(parts), "triangles": sum(m.triangle_count() for _, m, _, _ in parts)}
         return parts, meta, preview
@@ -2819,6 +3306,345 @@ class CustomizerEngine:
         if mb_text.triangle_count() > 0:
             parts.append(("QR_Label_Text", mb_text, c_accent, (0.0, 0.0, 0.0)))
         meta = {"width_mm": round(w, 1), "height_mm": round(h, 1), "depth_mm": round(base_h + qr_h, 1), "qr_modules": n_mod, "parts_count": len(parts), "triangles": sum(m.triangle_count() for _, m, _, _ in parts)}
+        return parts, meta, preview
+
+
+    @staticmethod
+    def build_cookie_cutter(p: Dict[str, Any], build_3d: bool = True) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any], List[Dict[str, Any]]]:
+        """Tapered Cookie Cutter + Mirrored Fondant/Cookie Embosser Stamp Kit (support-free)."""
+        line1 = str(p.get("line1", "BAKERY"))
+        line2 = str(p.get("line2", ""))
+        font_style = str(p.get("font_style", "rounded"))
+        custom_ttf = str(p.get("custom_ttf_b64", ""))
+        icon_name = str(p.get("icon_name", "heart"))
+        custom_svg = str(p.get("custom_svg", ""))
+        custom_image = p.get("custom_image")
+        img_use_detail = bool(p.get("img_use_detail", True))
+
+        cc_mode = str(p.get("cc_mode", "kit_2pc"))          # kit_2pc | cutter_only | stamp_only
+        cc_shape = str(p.get("cc_shape", "auto_image"))     # auto_image | contour | medal | heart | star | cloud | hexagon | shield | rect
+        cc_size = max(35.0, min(150.0, float(p.get("cc_size_mm", 70.0))))
+        cc_h = max(10.0, min(22.0, float(p.get("cc_height_mm", 15.0))))
+        blade_mm = max(0.55, min(1.30, float(p.get("cc_blade_mm", 0.75))))
+        flange_mm = max(2.2, min(6.0, float(p.get("cc_flange_mm", 3.6))))
+        clearance_mm = max(0.4, min(2.0, float(p.get("cc_clearance_mm", 0.9))))
+        relief_mm = max(1.0, min(4.0, float(p.get("cc_relief_mm", 2.2))))
+        c_cutter = str(p.get("color_base", "#EC4899"))
+        c_stamp = str(p.get("color_text", "#F59E0B"))
+        c_detail = str(p.get("color_accent", "#FFFFFF"))
+
+        # 1. Build outer silhouette + internal artwork
+        img_sil: List[Shape2D] = []
+        img_det: List[Shape2D] = []
+        if isinstance(custom_image, dict) and custom_image.get("silhouette_b64"):
+            img_sil = decode_image_mask_to_shapes(custom_image, cc_size, use_detail=False, fill_holes=True)
+            if img_use_detail and custom_image.get("detail_b64"):
+                img_det = decode_image_mask_to_shapes(custom_image, cc_size * 0.90, use_detail=True, fill_holes=False)
+
+        ic_shapes: List[Shape2D] = []
+        if not img_sil:
+            if icon_name and icon_name != "none":
+                ic_shapes = make_builtin_icon_shapes(icon_name, cc_size * (0.86 if cc_shape == "auto_image" else 0.40))
+            elif custom_svg:
+                ic_shapes = parse_svg_to_shapes(custom_svg, cc_size * (0.86 if cc_shape == "auto_image" else 0.40))
+
+        txt_shapes: List[Shape2D] = []
+        if line1.strip() or line2.strip():
+            fh = max(7.0, min(22.0, cc_size * 0.16))
+            raw_t, tw, th = layout_multiline_text(line1, line2, fh, font_style, custom_ttf)
+            # Fit text cleanly within 72% of cutter width
+            if tw > cc_size * 0.72 and tw > 1e-3:
+                sc_t = (cc_size * 0.72) / tw
+                raw_t = _scale_shapes(raw_t, sc_t, sc_t)
+                tw *= sc_t; th *= sc_t
+            txt_shapes = _translate_shapes(raw_t, -tw * 0.5, -th * 0.5)
+
+        # Determine cutter outer silhouette
+        if cc_shape == "auto_image" and img_sil:
+            cut_sil = compute_offset_shapes(img_sil, 1.8, step_mm=0.35, fill_holes=True, smooth_closing_mm=2.2)
+            stamp_art = list(img_det) if img_det else list(txt_shapes)
+        elif cc_shape == "auto_image" and ic_shapes:
+            cut_sil = compute_offset_shapes(ic_shapes, 2.2, step_mm=0.35, fill_holes=True, smooth_closing_mm=2.0)
+            stamp_art = list(txt_shapes) if txt_shapes else compute_offset_shapes(ic_shapes, -1.5, step_mm=0.35, fill_holes=False)
+        elif cc_shape == "contour" and (txt_shapes or ic_shapes or img_sil):
+            base_src = list(txt_shapes) + list(ic_shapes) + list(img_sil)
+            cut_sil = compute_offset_shapes(base_src, 5.5, step_mm=0.38, fill_holes=True, smooth_closing_mm=3.2)
+            stamp_art = list(txt_shapes) + (list(img_det) if img_det else list(ic_shapes))
+        else:
+            sh = cc_shape if cc_shape not in ("auto_image", "contour") else "medal"
+            sh_w = cc_size
+            sh_h = cc_size if sh in ("medal", "heart", "star", "hexagon", "shield") else cc_size * 0.76
+            ring = make_named_shape_ring(sh, sh_w, sh_h, corner_r=8.0)
+            cut_sil = [(ring, [])]
+            if img_det:
+                stamp_art = list(img_det)
+            elif img_sil:
+                stamp_art = _scale_shapes(img_sil, 0.72, 0.72)
+            else:
+                # Stack icon above text if both exist
+                if ic_shapes and txt_shapes:
+                    tb = _shapes_bounds(txt_shapes)
+                    ib = _shapes_bounds(ic_shapes)
+                    ic_up = _translate_shapes(ic_shapes, 0.0, (tb[3] - tb[1]) * 0.5 + (ib[3] - ib[1]) * 0.38 + 2.0)
+                    tx_dn = _translate_shapes(txt_shapes, 0.0, -(ib[3] - ib[1]) * 0.35)
+                    stamp_art = ic_up + tx_dn
+                else:
+                    stamp_art = list(txt_shapes) + list(ic_shapes)
+
+        # Center cut_sil cleanly
+        cb = _shapes_bounds(cut_sil)
+        ccx = 0.5 * (cb[0] + cb[2]); ccy = 0.5 * (cb[1] + cb[3])
+        cut_sil = _translate_shapes(cut_sil, -ccx, -ccy)
+        if stamp_art:
+            sb = _shapes_bounds(stamp_art)
+            stamp_art = _translate_shapes(stamp_art, -0.5 * (sb[0] + sb[2]), -0.5 * (sb[1] + sb[3]))
+
+        # Compute 4-tier tapered cutter blade rings (support-free, flange at Z=0!)
+        step = 0.35
+        flange_outer = compute_offset_shapes(cut_sil, flange_mm, step_mm=step, fill_holes=True)
+        shld_outer = compute_offset_shapes(cut_sil, max(blade_mm + 0.90, 1.65), step_mm=step, fill_holes=True)
+        mid_outer = compute_offset_shapes(cut_sil, max(blade_mm + 0.42, 1.15), step_mm=step, fill_holes=True)
+        tip_outer = compute_offset_shapes(cut_sil, blade_mm, step_mm=step, fill_holes=True)
+
+        flange_wall = boolean_subtract_shapes(flange_outer, cut_sil, 0.0, step)
+        shld_wall = boolean_subtract_shapes(shld_outer, cut_sil, 0.0, step)
+        mid_wall = boolean_subtract_shapes(mid_outer, cut_sil, 0.0, step)
+        tip_wall = boolean_subtract_shapes(tip_outer, cut_sil, 0.0, step)
+
+        # Compute matching embosser stamp plate (inset by clearance_mm) + mirrored relief
+        stamp_plate = compute_offset_shapes(cut_sil, -clearance_mm, step_mm=step, fill_holes=True)
+        if not stamp_plate:
+            stamp_plate = _scale_shapes(cut_sil, 0.88, 0.88)
+        stamp_art_mir = _mirror_shapes_x(stamp_art) if stamp_art else []
+        # Fit mirrored art inside 86% of stamp_plate bounds
+        if stamp_art_mir:
+            pb = _shapes_bounds(stamp_plate)
+            ab = _shapes_bounds(stamp_art_mir)
+            pw = max(6.0, pb[2] - pb[0]); ph = max(6.0, pb[3] - pb[1])
+            aw = max(1e-3, ab[2] - ab[0]); ah = max(1e-3, ab[3] - ab[1])
+            narrow_bot = cc_shape in ("heart", "shield", "star")
+            fit_ratio = 0.64 if narrow_bot else 0.80
+            sc_fit = min((pw * fit_ratio) / aw, (ph * fit_ratio) / ah, 1.0)
+            if sc_fit < 0.99:
+                stamp_art_mir = _scale_shapes(stamp_art_mir, sc_fit, sc_fit)
+            if narrow_bot:
+                stamp_art_mir = _translate_shapes(stamp_art_mir, 0.0, ph * 0.09)
+
+        fb = _shapes_bounds(flange_outer)
+        cw = fb[2] - fb[0]; ch = fb[3] - fb[1]
+        dx_stamp = (cw + 14.0) if cc_mode == "kit_2pc" else 0.0
+
+        preview: List[Dict[str, Any]] = []
+        if cc_mode in ("kit_2pc", "cutter_only"):
+            preview.append(_pack_preview_layer("Cutter_Flange", c_cutter, flange_wall))
+            preview.append(_pack_preview_layer("Cutter_Blade_Edge", c_detail, tip_wall))
+        if cc_mode in ("kit_2pc", "stamp_only"):
+            sp_prev = _translate_shapes(stamp_plate, dx_stamp, 0.0)
+            preview.append(_pack_preview_layer("Embosser_Plate", c_stamp, sp_prev))
+            if stamp_art_mir:
+                preview.append(_pack_preview_layer("Embosser_Relief_Mirrored", c_detail, _translate_shapes(stamp_art_mir, dx_stamp, 0.0)))
+
+        tot_w = (cw * 2.0 + 14.0) if cc_mode == "kit_2pc" else cw
+        tot_h = ch
+        tot_z = cc_h if cc_mode in ("kit_2pc", "cutter_only") else (3.0 + relief_mm)
+
+        if not build_3d:
+            return [], {"width_mm": round(tot_w, 1), "height_mm": round(tot_h, 1), "depth_mm": round(tot_z, 1), "parts_count": len(preview), "triangles": 0}, preview
+
+        parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = []
+        if cc_mode in ("kit_2pc", "cutter_only"):
+            mb_cut = MeshBuilder()
+            z1 = 2.6
+            z2 = min(cc_h - 3.5, max(z1 + 2.0, cc_h * 0.44))
+            z3 = min(cc_h - 1.8, max(z2 + 1.8, cc_h * 0.74))
+            for o, hs in flange_wall:
+                mb_cut.add_extruded_shape(o, hs, 0.0, z1)
+            for o, hs in shld_wall:
+                mb_cut.add_extruded_shape(o, hs, z1, z2)
+            for o, hs in mid_wall:
+                mb_cut.add_extruded_shape(o, hs, z2, z3)
+            for o, hs in tip_wall:
+                mb_cut.add_extruded_shape(o, hs, z3, cc_h)
+            parts.append(("Cookie_Cutter_Tapered", mb_cut, c_cutter, (0.0, 0.0, 0.0)))
+
+        if cc_mode in ("kit_2pc", "stamp_only"):
+            mb_st_base = MeshBuilder()
+            mb_st_rel = MeshBuilder()
+            st_base_h = 3.0
+            for o, hs in stamp_plate:
+                mb_st_base.add_extruded_shape(o, hs, 0.0, st_base_h)
+            for o, hs in stamp_art_mir:
+                mb_st_rel.add_extruded_shape(o, hs, st_base_h, st_base_h + relief_mm)
+            off = (dx_stamp, 0.0, 0.0) if cc_mode == "kit_2pc" else (0.0, 0.0, 0.0)
+            parts.append(("Cookie_Embosser_Base", mb_st_base, c_stamp, off))
+            if mb_st_rel.triangle_count() > 0:
+                parts.append(("Cookie_Embosser_Relief", mb_st_rel, c_detail, off))
+
+        meta = {
+            "width_mm": round(tot_w, 1),
+            "height_mm": round(tot_h, 1),
+            "depth_mm": round(tot_z, 1),
+            "parts_count": len(parts),
+            "triangles": sum(m.triangle_count() for _, m, _, _ in parts),
+        }
+        return parts, meta, preview
+
+    @staticmethod
+    def build_paper_embosser(p: Dict[str, Any], build_3d: bool = True) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any], List[Dict[str, Any]]]:
+        """Calibrated Blind Paper Embosser (Male Positive + Female Mirrored Cavity Dies)."""
+        line1 = str(p.get("line1", "EX LIBRIS"))
+        line2 = str(p.get("line2", "SEVENLABS"))
+        font_style = str(p.get("font_style", "serif"))
+        custom_ttf = str(p.get("custom_ttf_b64", ""))
+        icon_name = str(p.get("icon_name", "crown"))
+        custom_svg = str(p.get("custom_svg", ""))
+        custom_image = p.get("custom_image")
+        img_use_detail = bool(p.get("img_use_detail", True))
+
+        pe_format = str(p.get("pe_format", "manual_press"))  # manual_press | metal_inserts
+        pe_shape = str(p.get("pe_shape", "round"))           # round | rect
+        pe_paper = str(p.get("pe_paper", "medium"))          # light | medium | heavy
+        pe_size = max(28.0, min(75.0, float(p.get("pe_size_mm", 42.0))))
+        ring_border = bool(p.get("pe_ring_border", True))
+        c_male = str(p.get("color_base", "#0F172A"))
+        c_female = str(p.get("color_text", "#0284C7"))
+        c_art = str(p.get("color_accent", "#F59E0B"))
+
+        # Calibrated radial paper-thickness clearance & relief depth
+        if pe_paper == "light":
+            paper_clr, relief_h = 0.30, 0.95
+        elif pe_paper == "heavy":
+            paper_clr, relief_h = 0.55, 1.35
+        else:
+            paper_clr, relief_h = 0.42, 1.15
+
+        base_h = 3.2 if pe_format == "manual_press" else 2.2
+        die_w = pe_size
+        die_h = pe_size if pe_shape == "round" else max(20.0, pe_size * 0.56)
+
+        # Build artwork (image OR icon + text + optional decorative seal ring)
+        art_shapes: List[Shape2D] = []
+        if isinstance(custom_image, dict) and (custom_image.get("detail_b64") or custom_image.get("silhouette_b64")):
+            art_shapes = decode_image_mask_to_shapes(custom_image, min(die_w, die_h) * 0.68, use_detail=img_use_detail, fill_holes=not img_use_detail)
+        else:
+            ic_s: List[Shape2D] = []
+            if icon_name and icon_name != "none":
+                ic_s = make_builtin_icon_shapes(icon_name, min(die_w, die_h) * 0.28)
+            elif custom_svg:
+                ic_s = parse_svg_to_shapes(custom_svg, min(die_w, die_h) * 0.28)
+            tx_s: List[Shape2D] = []
+            if line1.strip() or line2.strip():
+                fh = max(5.2, min(14.0, die_h * (0.20 if line2.strip() else 0.26)))
+                raw_t, tw, th = layout_multiline_text(line1, line2, fh, font_style, custom_ttf)
+                max_tw = die_w * 0.74
+                if tw > max_tw and tw > 1e-3:
+                    sc = max_tw / tw
+                    raw_t = _scale_shapes(raw_t, sc, sc)
+                    tw *= sc; th *= sc
+                tx_s = _translate_shapes(raw_t, -tw * 0.5, -th * 0.5)
+            if ic_s and tx_s:
+                tb = _shapes_bounds(tx_s)
+                ib = _shapes_bounds(ic_s)
+                ic_s = _translate_shapes(ic_s, 0.0, (tb[3] - tb[1]) * 0.5 + (ib[3] - ib[1]) * 0.36 + 1.5)
+                tx_s = _translate_shapes(tx_s, 0.0, -(ib[3] - ib[1]) * 0.32)
+            art_shapes = ic_s + tx_s
+
+        if ring_border:
+            bw = 1.25
+            if pe_shape == "round":
+                ro = die_w * 0.44
+                ri = max(8.0, ro - bw)
+                art_shapes.append((make_circle_ring(0.0, 0.0, ro, 64), [list(reversed(make_circle_ring(0.0, 0.0, ri, 64)))]))
+            else:
+                ro_r = make_rounded_rect_ring(-die_w * 0.44, -die_h * 0.42, die_w * 0.44, die_h * 0.42, 3.0)
+                ri_r = make_rounded_rect_ring(-die_w * 0.44 + bw, -die_h * 0.42 + bw, die_w * 0.44 - bw, die_h * 0.42 - bw, 2.0)
+                art_shapes.append((ro_r, [list(reversed(ri_r))]))
+
+        # Build die plate outline (Manual Press with top alignment bar vs Compact Metal Press Insert)
+        if pe_format == "manual_press":
+            plate_w = die_w + 18.0
+            plate_h = die_h + 18.0
+            # Shift art slightly downward (-5 mm) so alignment pins sit comfortably above the paper insertion zone
+            art_shapes = _translate_shapes(art_shapes, 0.0, -4.5)
+            plate_outer = make_rounded_rect_ring(-plate_w * 0.5, -plate_h * 0.5, plate_w * 0.5, plate_h * 0.5, 6.0)
+            pin_x = plate_w * 0.5 - 6.5
+            pin_y = plate_h * 0.5 - 6.5
+            pin_r = 2.40
+            hole_r = 2.65  # +0.25 mm radial tolerance (0.50 mm diametral) for smooth mating
+            male_pins: List[Shape2D] = [
+                (make_circle_ring(-pin_x, pin_y, pin_r, 28), []),
+                (make_circle_ring(pin_x, pin_y, pin_r, 28), []),
+            ]
+            female_holes: List[List[Tuple[float, float]]] = [
+                list(reversed(make_circle_ring(-pin_x, pin_y, hole_r, 28))),
+                list(reversed(make_circle_ring(pin_x, pin_y, hole_r, 28))),
+            ]
+        else:
+            plate_w = die_w
+            plate_h = die_h
+            if pe_shape == "round":
+                plate_outer = make_circle_ring(0.0, 0.0, die_w * 0.5, 64)
+            else:
+                plate_outer = make_rounded_rect_ring(-die_w * 0.5, -die_h * 0.5, die_w * 0.5, die_h * 0.5, 3.5)
+            male_pins = []
+            female_holes = []
+
+        # Female cavity = mirrored artwork dilated radially by paper_clr
+        step = 0.22
+        art_mir = _mirror_shapes_x(art_shapes)
+        art_cavity = compute_offset_shapes(art_mir, paper_clr, step_mm=step, fill_holes=False)
+        female_face = boolean_subtract_shapes([(plate_outer, female_holes)], art_cavity, 0.0, step)
+
+        # Slightly narrowed upper tip of male relief for clean non-tearing emboss
+        art_tip = compute_offset_shapes(art_shapes, -0.10, step_mm=step, fill_holes=False)
+        if not art_tip:
+            art_tip = art_shapes
+
+        dx_fem = plate_w + 12.0
+        preview = [
+            _pack_preview_layer("Male_Die_Base", c_male, [(plate_outer, [])]),
+            _pack_preview_layer("Male_Positive_Relief", c_art, art_shapes),
+            _pack_preview_layer("Female_Die_Recessed", c_female, _translate_shapes(female_face, dx_fem, 0.0)),
+        ]
+        if male_pins:
+            preview.append(_pack_preview_layer("Alignment_Pins", c_art, male_pins))
+
+        tot_w = plate_w * 2.0 + 12.0
+        tot_h = plate_h
+        tot_z = base_h + relief_h + (2.6 if pe_format == "manual_press" else 0.0)
+
+        if not build_3d:
+            return [], {"width_mm": round(tot_w, 1), "height_mm": round(tot_h, 1), "depth_mm": round(tot_z, 1), "parts_count": len(preview), "triangles": 0}, preview
+
+        mb_male = MeshBuilder()
+        mb_male.add_extruded_shape(plate_outer, [], 0.0, base_h)
+        # Registration notch at TOP center (small 1.4 mm indicator tab on outer top edge)
+        mb_male.add_box(-2.2, plate_h * 0.5 - 0.5, 0.0, 2.2, plate_h * 0.5 + 1.0, base_h)
+        for o, hs in art_shapes:
+            mb_male.add_extruded_shape(o, hs, base_h, base_h + relief_h * 0.55)
+        for o, hs in art_tip:
+            mb_male.add_extruded_shape(o, hs, base_h + relief_h * 0.55, base_h + relief_h)
+        for o, hs in male_pins:
+            mb_male.add_extruded_shape(o, hs, base_h, base_h + relief_h + 2.6)
+
+        mb_fem = MeshBuilder()
+        mb_fem.add_extruded_shape(plate_outer, female_holes, 0.0, base_h)
+        mb_fem.add_box(-2.2, plate_h * 0.5 - 0.5, 0.0, 2.2, plate_h * 0.5 + 1.0, base_h)
+        for o, hs in female_face:
+            mb_fem.add_extruded_shape(o, hs, base_h, base_h + relief_h)
+
+        parts = [
+            ("Embosser_Male_Die", mb_male, c_male, (0.0, 0.0, 0.0)),
+            ("Embosser_Female_Die", mb_fem, c_female, (dx_fem, 0.0, 0.0)),
+        ]
+        meta = {
+            "width_mm": round(tot_w, 1),
+            "height_mm": round(tot_h, 1),
+            "depth_mm": round(tot_z, 1),
+            "paper_clearance_mm": paper_clr,
+            "parts_count": len(parts),
+            "triangles": sum(m.triangle_count() for _, m, _, _ in parts),
+        }
         return parts, meta, preview
 
 
@@ -3116,31 +3942,31 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="card">
-  <h2>✨ Orca Customizer Studio v1.0.0</h2>
-  <div class="sub">100% Offline Parametric Customizer with Live WYSIWYG Preview by sevenlabs3d</div>
+  <h2>✨ Orca Customizer Studio v2.0.0</h2>
+  <div class="sub" id="cfg_sub">100% Offline Parametric Customizer with Live WYSIWYG Preview by sevenlabs3d</div>
   <div class="row">
     <div>
-      <label for="cfg_lang">Interface Language</label>
+      <label for="cfg_lang" id="lbl_cfg_lang">Interface Language</label>
       <select id="cfg_lang">
-        <option value="auto">Auto (OrcaSlicer)</option><option value="en">English</option><option value="pt">Português (BR)</option>
+        <option value="auto" id="opt_lang_auto">Auto (OrcaSlicer)</option><option value="en">English</option><option value="pt">Português (BR)</option>
         <option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option>
         <option value="zh">简体中文</option><option value="ja">日本語</option>
       </select>
     </div>
     <div>
-      <label for="cfg_clear">Snap-Fit / Diffuser Clearance (mm)</label>
+      <label for="cfg_clear" id="lbl_cfg_clear">Snap-Fit / Diffuser Clearance (mm)</label>
       <input id="cfg_clear" type="number" step="0.05" min="0.05" max="0.50" value="0.20"/>
     </div>
   </div>
   <div class="row">
-    <div><label for="cfg_cbase">Default Base Color</label><input id="cfg_cbase" type="color" value="#1E293B"/></div>
-    <div><label for="cfg_ctext">Default Text / QR Color</label><input id="cfg_ctext" type="color" value="#F472B6"/></div>
+    <div><label for="cfg_cbase" id="lbl_cfg_cbase">Default Base Color</label><input id="cfg_cbase" type="color" value="#1E293B"/></div>
+    <div><label for="cfg_ctext" id="lbl_cfg_ctext">Default Text / QR Color</label><input id="cfg_ctext" type="color" value="#F472B6"/></div>
   </div>
   <div class="row">
-    <div><label for="cfg_cacc">Default Accent / Outline</label><input id="cfg_cacc" type="color" value="#FFFFFF"/></div>
+    <div><label for="cfg_cacc" id="lbl_cfg_cacc">Default Accent / Outline</label><input id="cfg_cacc" type="color" value="#FFFFFF"/></div>
     <div>
-      <label for="cfg_mode">Panel Mode</label>
-      <select id="cfg_mode"><option value="sidebar">Dock Sidebar + Page Tab</option><option value="page">Page Tab Only</option></select>
+      <label for="cfg_mode" id="lbl_cfg_mode">Panel Mode</label>
+      <select id="cfg_mode"><option value="sidebar" id="opt_mode_side">Dock Sidebar + Page Tab</option><option value="page" id="opt_mode_page">Page Tab Only</option></select>
     </div>
   </div>
   <div><button id="btn_save" class="btn" type="button">Save Preferences</button><span id="cfg_status" class="status"></span></div>
@@ -3148,6 +3974,33 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
 <script>
 (function(){
   const INIT = __INIT_CFG__;
+  const CFG_I18N = {
+    en: { sub:"100% Offline Parametric Customizer with Live WYSIWYG Preview by sevenlabs3d", lang:"Interface Language", auto:"Auto (OrcaSlicer)", clear:"Snap-Fit / Diffuser Clearance (mm)", cbase:"Default Base Color", ctext:"Default Text / QR Color", cacc:"Default Accent / Outline", mode:"Panel Mode", side:"Dock Sidebar + Page Tab", page:"Page Tab Only", save:"Save Preferences", saved:"Saved!" },
+    pt: { sub:"Personalizador Paramétrico 100% Offline com Prévia WYSIWYG Real por sevenlabs3d", lang:"Idioma da Interface", auto:"Automático (OrcaSlicer)", clear:"Folga de Encaixe / Difusor (mm)", cbase:"Cor Padrão da Base", ctext:"Cor Padrão do Texto / QR", cacc:"Cor Padrão de Borda / Destaque", mode:"Modo do Painel", side:"Barra Lateral + Aba Superior", page:"Apenas Aba Superior", save:"Salvar Preferências", saved:"Salvo!" },
+    es: { sub:"Personalizador Paramétrico 100% Offline con Vista Previa Real por sevenlabs3d", lang:"Idioma de la Interfaz", auto:"Automático (OrcaSlicer)", clear:"Holgura de Encaje / Difusor (mm)", cbase:"Color Base Predeterminado", ctext:"Color de Texto / QR", cacc:"Color de Borde / Acento", mode:"Modo del Panel", side:"Barra Lateral + Pestaña", page:"Solo Pestaña", save:"Guardar Preferencias", saved:"¡Guardado!" },
+    de: { sub:"100% Offline Parametrischer Customizer mit Live-Vorschau von sevenlabs3d", lang:"Sprache der Oberfläche", auto:"Automatisch (OrcaSlicer)", clear:"Spaltmaß / Diffusor-Toleranz (mm)", cbase:"Standard-Basisfarbe", ctext:"Standard-Text- / QR-Farbe", cacc:"Standard-Akzent / Kontur", mode:"Panel-Modus", side:"Seitenleiste + Tab", page:"Nur Tab", save:"Einstellungen speichern", saved:"Gespeichert!" },
+    fr: { sub:"Personnaliseur Paramétrique 100% Hors-ligne avec Aperçu Réel par sevenlabs3d", lang:"Langue de l'interface", auto:"Auto (OrcaSlicer)", clear:"Jeu d'assemblage / Diffuseur (mm)", cbase:"Couleur de base par défaut", ctext:"Couleur Texte / QR", cacc:"Couleur Accent / Contour", mode:"Mode du panneau", side:"Barre latérale + Onglet", page:"Onglet uniquement", save:"Enregistrer", saved:"Enregistré !" },
+    zh: { sub:"由 sevenlabs3d 开发的 100% 离线实时预览参数化定制工具", lang:"界面语言", auto:"自动 (OrcaSlicer)", clear:"卡扣 / 柔光罩间隙 (mm)", cbase:"默认底座颜色", ctext:"默认文字 / 二维码颜色", cacc:"默认描边 / 点缀颜色", mode:"面板模式", side:"侧边栏 + 顶部标签页", page:"仅顶部标签页", save:"保存设置", saved:"已保存！" },
+    ja: { sub:"sevenlabs3d による100%オフライン・リアルタイムプレビュー対応カスタマイザー", lang:"表示言語", auto:"自動 (OrcaSlicer)", clear:"はめ込み / ディフューザー隙間 (mm)", cbase:"デフォルトベース色", ctext:"デフォルト文字 / QR色", cacc:"デフォルトアクセント色", mode:"パネル表示モード", side:"サイドバー + タブ", page:"タブのみ", save:"設定を保存", saved:"保存しました！" }
+  };
+  let curLang = "en";
+  function applyCfgLang(selVal){
+    const raw = (!selVal || selVal === "auto") ? (INIT.app_lang || navigator.language || "en") : selVal;
+    const k = String(raw).toLowerCase().slice(0, 2);
+    curLang = CFG_I18N[k] ? k : "en";
+    const d = CFG_I18N[curLang];
+    document.getElementById("cfg_sub").textContent = d.sub;
+    document.getElementById("lbl_cfg_lang").textContent = d.lang;
+    document.getElementById("opt_lang_auto").textContent = d.auto;
+    document.getElementById("lbl_cfg_clear").textContent = d.clear;
+    document.getElementById("lbl_cfg_cbase").textContent = d.cbase;
+    document.getElementById("lbl_cfg_ctext").textContent = d.ctext;
+    document.getElementById("lbl_cfg_cacc").textContent = d.cacc;
+    document.getElementById("lbl_cfg_mode").textContent = d.mode;
+    document.getElementById("opt_mode_side").textContent = d.side;
+    document.getElementById("opt_mode_page").textContent = d.page;
+    document.getElementById("btn_save").textContent = d.save;
+  }
   try {
     const bg = getComputedStyle(document.documentElement).getPropertyValue("--orca-bg").trim();
     const m = bg && bg.match(/\d+/g);
@@ -3160,6 +4013,8 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
   document.getElementById("cfg_ctext").value = INIT.default_text_color || "#F472B6";
   document.getElementById("cfg_cacc").value = INIT.default_accent_color || "#FFFFFF";
   document.getElementById("cfg_mode").value = INIT.ui_access_mode || "sidebar";
+  applyCfgLang(document.getElementById("cfg_lang").value);
+  document.getElementById("cfg_lang").addEventListener("change", function(e){ applyCfgLang(e.target.value); });
   document.getElementById("btn_save").addEventListener("click", function(){
     if(window.orca && typeof window.orca.postMessage === "function"){
       window.orca.postMessage(JSON.stringify({
@@ -3171,7 +4026,7 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
         ui_access_mode:document.getElementById("cfg_mode").value
       }));
     }
-    document.getElementById("cfg_status").textContent = "Saved!";
+    document.getElementById("cfg_status").textContent = CFG_I18N[curLang].saved;
     setTimeout(function(){ document.getElementById("cfg_status").textContent = ""; }, 2000);
   });
 })();
@@ -3233,13 +4088,15 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .hidden { display:none !important; }
   .lang-sel { padding:3px 7px; border-radius:6px; border:1px solid var(--border); background:var(--panel); color:var(--txt); font-size:11.5px; }
   .hint { font-size:11px; color:var(--muted); margin-top:2px; }
+  input:disabled, select:disabled, button:disabled { opacity:0.45; cursor:not-allowed; }
+  .btn-disabled { opacity:0.45 !important; pointer-events:none; cursor:not-allowed !important; }
 </style>
 </head>
 <body>
 <div class="header">
   <div class="brand">
     <span>✨ Orca Customizer Studio</span>
-    <span class="badge">v1.0.0 · WYSIWYG · Low Risk</span>
+    <span class="badge">v2.0.0 · WYSIWYG · Low Risk</span>
   </div>
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
     <span id="bed_badge" class="bed-badge">Bed: 256 × 256 mm</span>
@@ -3256,6 +4113,8 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <button class="tab" data-tab="cake_topper" type="button" id="t_cake">🎂 Cake Topper</button>
   <button class="tab" data-tab="channel_letter" type="button" id="t_letter">💡 Channel Letter</button>
   <button class="tab" data-tab="qr_plaque" type="button" id="t_qr">📱 3D QR Plaque</button>
+  <button class="tab" data-tab="cookie_cutter" type="button" id="t_cookie">🍪 Cookie Cutter</button>
+  <button class="tab" data-tab="paper_embosser" type="button" id="t_paper">📜 Paper Embosser</button>
 </div>
 
 <div class="grid">
@@ -3276,7 +4135,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="f-row" id="wrap_font">
         <div>
-          <label for="in_font">Font Style</label>
+          <label for="in_font" id="lbl_font">Font Style</label>
           <select id="in_font">
             <option value="script">Script / Cursive</option>
             <option value="bold">Bold Geometric</option>
@@ -3286,7 +4145,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
           </select>
         </div>
         <div id="wrap_icon">
-          <label for="in_icon">Built-in Icon</label>
+          <label for="in_icon" id="lbl_icon">Built-in Icon</label>
           <select id="in_icon">
             <option value="none">None</option>
             <option value="heart">Heart ♥</option>
@@ -3302,10 +4161,28 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="field" id="wrap_uploads">
-        <div class="file-row">
-          <label class="btn-sm" style="margin:0;cursor:pointer;"><span>📂 Load .TTF Font</span><input id="in_ttf" type="file" accept=".ttf" style="display:none;"/></label>
-          <label id="btn_load_svg" class="btn-sm" style="margin:0;cursor:pointer;"><span>🎨 Load .SVG Icon</span><input id="in_svg" type="file" accept=".svg" style="display:none;"/></label>
+        <div class="file-row" style="flex-wrap:wrap;">
+          <label id="btn_load_ttf" class="btn-sm" style="margin:0;cursor:pointer;"><span id="txt_load_ttf">📂 Load .TTF Font</span><input id="in_ttf" type="file" accept=".ttf" style="display:none;"/></label>
+          <label id="btn_load_svg" class="btn-sm" style="margin:0;cursor:pointer;"><span id="txt_load_svg">🎨 Load .SVG Icon</span><input id="in_svg" type="file" accept=".svg" style="display:none;"/></label>
+          <label id="btn_load_img" class="btn-sm hidden" style="margin:0;cursor:pointer;"><span id="txt_load_img">🖼 + Add Image (PNG/JPG)</span><input id="in_img" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" multiple style="display:none;"/></label>
+          <button id="btn_clear_img" class="btn-sm hidden" type="button" title="Remove all loaded images">✕ All Imgs</button>
           <button id="btn_clear_assets" class="btn-sm hidden" type="button" title="Delete selected saved .TTF / .SVG from library">🗑</button>
+        </div>
+        <div id="img_controls" class="hidden" style="margin-top:6px;padding:7px 8px;border:1px solid var(--border);border-radius:7px;background:var(--panel);">
+          <div id="img_global_row" class="f-row-3" style="margin-bottom:4px;">
+            <div><label for="img_thresh"><span id="img_thresh_lbl">BG Cut</span> (<span id="img_thresh_v">38%</span>)</label><input id="img_thresh" type="range" min="0" max="100" step="2" value="38"/></div>
+            <div id="img_gcol_wrap">
+              <label for="img_gcolors">Colors</label>
+              <select id="img_gcolors"><option value="4">4 Colors (AMS)</option><option value="5">5 Colors</option><option value="3">3 Colors</option><option value="2">2 Colors</option><option value="1">1-Color Logo</option></select>
+            </div>
+            <div style="display:flex;flex-direction:column;justify-content:center;">
+              <label class="chk" style="margin:0;"><input id="img_invert" type="checkbox"/> Invert</label>
+              <label class="chk" style="margin:2px 0 0 0;"><input id="img_detail" type="checkbox" checked/> Detail</label>
+            </div>
+          </div>
+          <input id="img_size" type="hidden" value="48"/>
+          <div id="img_items_list" style="display:flex;flex-direction:column;gap:5px;margin-top:4px;"></div>
+          <div id="img_status" class="hint"></div>
         </div>
         <div id="asset_status" class="hint"></div>
       </div>
@@ -3418,8 +4295,31 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- CAKE TOPPER (3-LAYER + FACE-DOWN) -->
+    <!-- CAKE TOPPER 2.0 (5 STYLES + CHARACTER IMAGE UPLOAD) -->
     <div id="mod_cake_topper" class="hidden">
+      <div class="f-row">
+        <div>
+          <label for="ct_style">Cake Topper Style</label>
+          <select id="ct_style">
+            <option value="layered">1. Classic 3-Layer Organic</option>
+            <option value="hoop_circle">2. Circular Wreath / Hoop</option>
+            <option value="hoop_hex">3. Hexagonal Frame / Hoop</option>
+            <option value="age_banner">4. Big Age Number + Name</option>
+            <option value="plaque">5. Solid Backing Plaque</option>
+          </select>
+        </div>
+        <div id="ct_age_wrap" class="hidden">
+          <label for="ct_age">Age Number</label>
+          <input id="ct_age" type="text" value="15" maxlength="6"/>
+        </div>
+        <div id="ct_plaque_wrap" class="hidden">
+          <label for="ct_plaque_shape">Plaque Shape</label>
+          <select id="ct_plaque_shape">
+            <option value="cloud">Cloud</option><option value="heart">Heart</option>
+            <option value="shield">Shield</option><option value="medal">Circle</option>
+          </select>
+        </div>
+      </div>
       <div class="f-row-3">
         <div><label for="ct_fh">Text H mm</label><input id="ct_fh" type="number" value="22" min="12" max="48" step="1"/></div>
         <div><label for="ct_out">Outline mm</label><input id="ct_out" type="number" value="4.0" min="2.2" max="8" step="0.2"/></div>
@@ -3431,6 +4331,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div><label for="ct_base">Base Z mm</label><input id="ct_base" type="number" value="2.4" min="1.8" max="5" step="0.2"/></div>
       </div>
       <label class="chk"><input id="ct_flat" type="checkbox"/> Flat Face-Down Mode (for Holographic Plates)</label>
+      <div class="hint">Tip: Use "🖼 Load Image (PNG/JPG)" above to fuse any character, silhouette, or party logo onto your topper!</div>
     </div>
 
     <!-- CHANNEL LETTER / LIGHTBOX -->
@@ -3477,6 +4378,79 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+
+    <!-- COOKIE CUTTER & FONDANT EMBOSSER -->
+    <div id="mod_cookie_cutter" class="hidden">
+      <div class="f-row">
+        <div>
+          <label for="cc_mode">Kit Mode</label>
+          <select id="cc_mode">
+            <option value="kit_2pc">2-Piece Kit (Cutter + Embosser Stamp)</option>
+            <option value="cutter_only">Tapered Cutter Only</option>
+            <option value="stamp_only">Fondant / Cookie Stamp Only</option>
+          </select>
+        </div>
+        <div>
+          <label for="cc_shape">Outer Silhouette</label>
+          <select id="cc_shape">
+            <option value="auto_image">Auto from Image / Icon</option>
+            <option value="contour">Auto-Contour around Text</option>
+            <option value="medal">Circle</option>
+            <option value="heart">Heart</option>
+            <option value="star">Star</option>
+            <option value="cloud">Cloud</option>
+            <option value="hexagon">Hexagon</option>
+            <option value="shield">Shield</option>
+            <option value="rect">Rounded Rectangle</option>
+          </select>
+        </div>
+      </div>
+      <div class="f-row-3">
+        <div><label for="cc_size">Size mm</label><input id="cc_size" type="number" value="70" min="35" max="150" step="2"/></div>
+        <div><label for="cc_h">Blade H mm</label><input id="cc_h" type="number" value="15" min="10" max="22" step="1"/></div>
+        <div><label for="cc_blade">Edge mm</label><input id="cc_blade" type="number" value="0.75" min="0.55" max="1.30" step="0.05"/></div>
+      </div>
+      <div class="f-row-3">
+        <div><label for="cc_flange">Flange mm</label><input id="cc_flange" type="number" value="3.6" min="2.2" max="6.0" step="0.2"/></div>
+        <div><label for="cc_clr">Stamp Gap</label><input id="cc_clr" type="number" value="0.9" min="0.4" max="2.0" step="0.1"/></div>
+        <div><label for="cc_rel">Relief Z mm</label><input id="cc_rel" type="number" value="2.2" min="1.0" max="4.0" step="0.2"/></div>
+      </div>
+      <div class="hint">Prints flat with zero supports. Tip: Use food-safe PETG/PLA or place cling wrap over dough.</div>
+    </div>
+
+    <!-- PAPER EMBOSSER (BLIND DEBOSSER MALE + FEMALE DIES) -->
+    <div id="mod_paper_embosser" class="hidden">
+      <div class="f-row">
+        <div>
+          <label for="pe_format">Press Format</label>
+          <select id="pe_format">
+            <option value="manual_press">3D-Printed Manual Press (Alignment Pins)</option>
+            <option value="metal_inserts">Metal Plier / Desk Press Inserts</option>
+          </select>
+        </div>
+        <div>
+          <label for="pe_shape">Die Shape</label>
+          <select id="pe_shape">
+            <option value="round">Round Seal (Ø)</option>
+            <option value="rect">Rectangular Card</option>
+          </select>
+        </div>
+      </div>
+      <div class="f-row-3">
+        <div>
+          <label for="pe_paper">Paper Weight</label>
+          <select id="pe_paper">
+            <option value="light">75–100 gsm (0.30 mm)</option>
+            <option value="medium" selected>160–200 gsm (0.42 mm)</option>
+            <option value="heavy">240–300 gsm (0.55 mm)</option>
+          </select>
+        </div>
+        <div><label for="pe_size">Die Size mm</label><input id="pe_size" type="number" value="42" min="28" max="75" step="1"/></div>
+        <div style="display:flex;align-items:flex-end;"><label class="chk" style="margin-bottom:6px;"><input id="pe_ring" type="checkbox" checked/> Seal Ring</label></div>
+      </div>
+      <div class="hint">Generates calibrated Male (positive) + Female (mirrored cavity) dies with exact paper clearance.</div>
+    </div>
+
     <!-- Universal Exact Piece Width Override (0 = Auto) -->
     <div class="f-row" style="margin-top:8px;">
       <div>
@@ -3484,15 +4458,15 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <input id="in_target_w" type="number" value="0" min="0" max="450" step="2"/>
       </div>
       <div style="display:flex;align-items:flex-end;">
-        <div class="hint" style="margin-bottom:6px;">Scales XY proportionally while keeping Z thickness exact.</div>
+        <div class="hint" id="lbl_target_w_hint" style="margin-bottom:6px;">Scales XY proportionally while keeping Z thickness exact.</div>
       </div>
     </div>
 
     <!-- Multicolor Palette -->
     <div class="f-row-3" style="margin-top:8px;">
-      <div><label for="col_base">Base / Body</label><input id="col_base" type="color" value="#1E293B"/></div>
-      <div><label for="col_text">Text / QR</label><input id="col_text" type="color" value="#F472B6"/></div>
-      <div><label for="col_acc">Outline / Accent</label><input id="col_acc" type="color" value="#FFFFFF"/></div>
+      <div><label for="col_base" id="lbl_cbase">Base / Body</label><input id="col_base" type="color" value="#1E293B"/></div>
+      <div><label for="col_text" id="lbl_ctext">Text / QR</label><input id="col_text" type="color" value="#F472B6"/></div>
+      <div><label for="col_acc" id="lbl_cacc">Outline / Accent</label><input id="col_acc" type="color" value="#FFFFFF"/></div>
     </div>
 
     <div class="actions">
@@ -3508,9 +4482,9 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <canvas id="cv" width="700" height="400"></canvas>
     <div class="stats">
-      <div class="stat"><div class="stat-v" id="st_dims">-- × -- mm</div><div class="stat-l">Footprint (W × H)</div></div>
-      <div class="stat"><div class="stat-v" id="st_z">-- mm</div><div class="stat-l">Total Height (Z)</div></div>
-      <div class="stat"><div class="stat-v" id="st_parts">--</div><div class="stat-l">3MF Objects</div></div>
+      <div class="stat"><div class="stat-v" id="st_dims">-- × -- mm</div><div class="stat-l" id="lbl_st_dims">Footprint (W × H)</div></div>
+      <div class="stat"><div class="stat-v" id="st_z">-- mm</div><div class="stat-l" id="lbl_st_z">Total Height (Z)</div></div>
+      <div class="stat"><div class="stat-v" id="st_parts">--</div><div class="stat-l" id="lbl_st_parts">3MF Objects</div></div>
     </div>
     <div class="log"><span id="status_txt">Ready. Live geometry updates automatically.</span></div>
   </div>
@@ -3520,13 +4494,13 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
 (function(){
   const INIT = __INIT_STATE__;
   const I18N = {
-    en: { t_keychain:"🔑 Keychains & Names", t_sign:"🪧 Signs & Stamps", t_cake:"🎂 Cake Topper", t_letter:"💡 Channel Letter", t_qr:"📱 3D QR Plaque", btn_3mf:"📦 Export Multicolor .3MF", btn_stl:"⬇ Merged .STL", lbl_params:"Parameters", lbl_preview:"Live WYSIWYG Vector Preview", ready:"Ready. Live geometry updates automatically.", rendering:"Updating real geometry...", generating:"Generating watertight 3D mesh...", done:"Export ready! Drag into OrcaSlicer.", fits:"Fits", exceeds:"Exceeds bed" },
-    pt: { t_keychain:"🔑 Chaveiros & Nomes", t_sign:"🪧 Placas & Carimbos", t_cake:"🎂 Topo de Bolo", t_letter:"💡 Letra Caixa", t_qr:"📱 Placa QR 3D", btn_3mf:"📦 Exportar .3MF Multicolor", btn_stl:"⬇ .STL Único", lbl_params:"Parâmetros", lbl_preview:"Prévia Vetorial Real (WYSIWYG)", ready:"Pronto. A prévia mostra a geometria real em tempo real.", rendering:"Atualizando geometria real...", generating:"Gerando malha 3D fechada...", done:"Arquivo pronto! Arraste para a mesa do OrcaSlicer.", fits:"Cabe em", exceeds:"Excede a mesa" },
-    es: { t_keychain:"🔑 Llaveros y Nombres", t_sign:"🪧 Letreros y Sellos", t_cake:"🎂 Adorno Tarta", t_letter:"💡 Letra LED", t_qr:"📱 Placa QR 3D", btn_3mf:"📦 Exportar .3MF Multicolor", btn_stl:"⬇ .STL Unido", lbl_params:"Parámetros", lbl_preview:"Vista Previa Real", ready:"Listo. Vista previa real automática.", rendering:"Actualizando...", generating:"Generando malla 3D...", done:"¡Listo! Arrastra a OrcaSlicer.", fits:"Cabe en", exceeds:"Excede cama" },
-    de: { t_keychain:"🔑 Anhänger & Namen", t_sign:"🪧 Schilder & Stempel", t_cake:"🎂 Cake Topper", t_letter:"💡 Leuchtbuchstabe", t_qr:"📱 3D QR-Schild", btn_3mf:"📦 Multicolor .3MF", btn_stl:"⬇ .STL Export", lbl_params:"Parameter", lbl_preview:"Echte Live-Vorschau", ready:"Bereit.", rendering:"Berechne...", generating:"Erzeuge 3D-Mesh...", done:"Fertig!", fits:"Passt auf", exceeds:"Zu groß" },
-    fr: { t_keychain:"🔑 Porte-clés & Noms", t_sign:"🪧 Plaques & Tampons", t_cake:"🎂 Cake Topper", t_letter:"💡 Lettre Boîtier", t_qr:"📱 Plaque QR 3D", btn_3mf:"📦 Exporter .3MF Multicouleur", btn_stl:"⬇ .STL Fusionné", lbl_params:"Paramètres", lbl_preview:"Aperçu Réel", ready:"Prêt.", rendering:"Calcul...", generating:"Génération 3D...", done:"Prêt !", fits:"Compatible", exceeds:"Dépasse plateau" },
-    zh: { t_keychain:"🔑 钥匙扣与立体字", t_sign:"🪧 标牌与印章", t_cake:"🎂 蛋糕插牌", t_letter:"💡 发光字", t_qr:"📱 3D二维码牌", btn_3mf:"📦 导出多色 .3MF", btn_stl:"⬇ 合并 .STL", lbl_params:"参数设置", lbl_preview:"实时真实几何预览", ready:"就绪。", rendering:"更新预览...", generating:"生成3D网格...", done:"完成！", fits:"适配", exceeds:"超出热床" },
-    ja: { t_keychain:"🔑 キーホルダー", t_sign:"🪧 プレート＆スタンプ", t_cake:"🎂 ケーキトッパー", t_letter:"💡 チャンネル文字", t_qr:"📱 3D QRプレート", btn_3mf:"📦 マルチカラー .3MF", btn_stl:"⬇ 統合 .STL", lbl_params:"パラメータ", lbl_preview:"リアルタイム実形状プレビュー", ready:"準備完了。", rendering:"更新中...", generating:"3Dメッシュ生成中...", done:"完了！", fits:"適合", exceeds:"ベッド超過" }
+    en: { t_keychain:"🔑 Keychains & Names", t_sign:"🪧 Signs & Stamps", t_cake:"🎂 Cake Topper", t_letter:"💡 Channel Letter", t_qr:"📱 3D QR Plaque", t_cookie:"🍪 Cookie Cutter", t_paper:"📜 Paper Embosser", btn_3mf:"📦 Export Multicolor .3MF", btn_stl:"⬇ Merged .STL", lbl_params:"Parameters", lbl_preview:"Live WYSIWYG Vector Preview", lbl_line1:"Text Line 1", lbl_line2:"Line 2 (Optional)", lbl_font:"Font Style", lbl_icon:"Built-in Icon", load_ttf:"📂 Load .TTF Font", load_svg:"🎨 Load .SVG Icon", load_img:"🖼 + Add Image (PNG/JPG)", clear_img:"✕ All Imgs", target_w:"Piece Width mm (0 = Auto)", target_w_hint:"Scales XY proportionally while keeping Z thickness exact.", cbase:"Base / Body", ctext:"Text / QR", cacc:"Outline / Accent", st_dims:"Footprint (W × H)", st_z:"Total Height (Z)", st_parts:"3MF Objects", dis_img:"Disabled while custom image is active", cake_l1:"Happy B-Day", cake_l2:"Anna", ready:"Ready. Live geometry updates automatically.", rendering:"Updating real geometry...", generating:"Generating watertight 3D mesh...", done:"Export ready! Drag into OrcaSlicer.", fits:"Fits", exceeds:"Exceeds bed" },
+    pt: { t_keychain:"🔑 Chaveiros & Nomes", t_sign:"🪧 Placas & Carimbos", t_cake:"🎂 Topo de Bolo", t_letter:"💡 Letra Caixa", t_qr:"📱 Placa QR 3D", t_cookie:"🍪 Cortador Biscoito", t_paper:"📜 Chancela Papel", btn_3mf:"📦 Exportar .3MF Multicolor", btn_stl:"⬇ .STL Único", lbl_params:"Parâmetros", lbl_preview:"Prévia Vetorial Real (WYSIWYG)", lbl_line1:"Texto Linha 1", lbl_line2:"Linha 2 (Opcional)", lbl_font:"Estilo da Fonte", lbl_icon:"Ícone Integrado", load_ttf:"📂 Carregar Fonte .TTF", load_svg:"🎨 Carregar Ícone .SVG", load_img:"🖼 + Imagem (PNG/JPG)", clear_img:"✕ Limpar Imgs", target_w:"Largura da Peça mm (0 = Auto)", target_w_hint:"Escala XY proporcionalmente mantendo a espessura Z exata.", cbase:"Base / Corpo", ctext:"Texto / QR", cacc:"Contorno / Destaque", st_dims:"Área (L × A)", st_z:"Altura Total (Z)", st_parts:"Objetos 3MF", dis_img:"Desabilitado enquanto houver imagem ativa", cake_l1:"Parabéns", cake_l2:"Ana", ready:"Pronto. A prévia mostra a geometria real em tempo real.", rendering:"Atualizando geometria real...", generating:"Gerando malha 3D fechada...", done:"Arquivo pronto! Arraste para a mesa do OrcaSlicer.", fits:"Cabe em", exceeds:"Excede a mesa" },
+    es: { t_keychain:"🔑 Llaveros y Nombres", t_sign:"🪧 Letreros y Sellos", t_cake:"🎂 Adorno Tarta", t_letter:"💡 Letra LED", t_qr:"📱 Placa QR 3D", t_cookie:"🍪 Cortador Galleta", t_paper:"📜 Sello Relieve Papel", btn_3mf:"📦 Exportar .3MF Multicolor", btn_stl:"⬇ .STL Unido", lbl_params:"Parámetros", lbl_preview:"Vista Previa Real", lbl_line1:"Texto Línea 1", lbl_line2:"Línea 2 (Opcional)", lbl_font:"Estilo de Fuente", lbl_icon:"Icono Integrado", load_ttf:"📂 Cargar Fuente .TTF", load_svg:"🎨 Cargar Icono .SVG", load_img:"🖼 + Imagen (PNG/JPG)", clear_img:"✕ Borrar Imgs", target_w:"Ancho de Pieza mm (0 = Auto)", target_w_hint:"Escala XY proporcional manteniendo el grosor Z exacto.", cbase:"Base / Cuerpo", ctext:"Texto / QR", cacc:"Contorno / Acento", st_dims:"Huella (An × Al)", st_z:"Altura Total (Z)", st_parts:"Objetos 3MF", dis_img:"Deshabilitado mientras hay una imagen activa", cake_l1:"¡Feliz Día!", cake_l2:"Ana", ready:"Listo. Vista previa real automática.", rendering:"Actualizando...", generating:"Generando malla 3D...", done:"¡Listo! Arrastra a OrcaSlicer.", fits:"Cabe en", exceeds:"Excede cama" },
+    de: { t_keychain:"🔑 Anhänger & Namen", t_sign:"🪧 Schilder & Stempel", t_cake:"🎂 Cake Topper", t_letter:"💡 Leuchtbuchstabe", t_qr:"📱 3D QR-Schild", t_cookie:"🍪 Ausstecher", t_paper:"📜 Prägestempel", btn_3mf:"📦 Multicolor .3MF", btn_stl:"⬇ .STL Export", lbl_params:"Parameter", lbl_preview:"Echte Live-Vorschau", lbl_line1:"Text Zeile 1", lbl_line2:"Zeile 2 (Optional)", lbl_font:"Schriftart", lbl_icon:"Symbol", load_ttf:"📂 .TTF Schrift laden", load_svg:"🎨 .SVG Symbol laden", load_img:"🖼 + Bild (PNG/JPG)", clear_img:"✕ Bilder löschen", target_w:"Breite mm (0 = Auto)", target_w_hint:"Skaliert XY proportional bei exakter Z-Höhe.", cbase:"Basis / Körper", ctext:"Text / QR", cacc:"Kontur / Akzent", st_dims:"Größe (B × H)", st_z:"Gesamthöhe (Z)", st_parts:"3MF-Objekte", dis_img:"Deaktiviert solange ein Bild aktiv ist", cake_l1:"Alles Gute", cake_l2:"Anna", ready:"Bereit.", rendering:"Berechne...", generating:"Erzeuge 3D-Mesh...", done:"Fertig!", fits:"Passt auf", exceeds:"Zu groß" },
+    fr: { t_keychain:"🔑 Porte-clés & Noms", t_sign:"🪧 Plaques & Tampons", t_cake:"🎂 Cake Topper", t_letter:"💡 Lettre Boîtier", t_qr:"📱 Plaque QR 3D", t_cookie:"🍪 Emporte-pièce", t_paper:"📜 Pince à Gaufrer", btn_3mf:"📦 Exporter .3MF Multicouleur", btn_stl:"⬇ .STL Fusionné", lbl_params:"Paramètres", lbl_preview:"Aperçu Réel", lbl_line1:"Texte Ligne 1", lbl_line2:"Ligne 2 (Optionnel)", lbl_font:"Police", lbl_icon:"Icône intégrée", load_ttf:"📂 Charger .TTF", load_svg:"🎨 Charger .SVG", load_img:"🖼 + Image (PNG/JPG)", clear_img:"✕ Effacer Imgs", target_w:"Largeur mm (0 = Auto)", target_w_hint:"Met à l'échelle XY en gardant l'épaisseur Z exacte.", cbase:"Base / Corps", ctext:"Texte / QR", cacc:"Contour / Accent", st_dims:"Dimensions (L × H)", st_z:"Hauteur totale (Z)", st_parts:"Objets 3MF", dis_img:"Désactivé tant qu'une image est active", cake_l1:"Bon Anniv", cake_l2:"Anna", ready:"Prêt.", rendering:"Calcul...", generating:"Génération 3D...", done:"Prêt !", fits:"Compatible", exceeds:"Dépasse plateau" },
+    zh: { t_keychain:"🔑 钥匙扣与立体字", t_sign:"🪧 标牌与印章", t_cake:"🎂 蛋糕插牌", t_letter:"💡 发光字", t_qr:"📱 3D二维码牌", t_cookie:"🍪 饼干模具", t_paper:"📜 钢印压花", btn_3mf:"📦 导出多色 .3MF", btn_stl:"⬇ 合并 .STL", lbl_params:"参数设置", lbl_preview:"实时真实几何预览", lbl_line1:"第一行文字", lbl_line2:"第二行文字（可选）", lbl_font:"字体样式", lbl_icon:"内置图标", load_ttf:"📂 导入 .TTF 字体", load_svg:"🎨 导入 .SVG 图标", load_img:"🖼 + 添加图片 (PNG/JPG)", clear_img:"✕ 清空图片", target_w:"成品宽度 mm (0 = 自动)", target_w_hint:"等比例缩放 XY 并保持 Z 厚度不变。", cbase:"底座 / 主体", ctext:"文字 / 二维码", cacc:"描边 / 点缀", st_dims:"平面尺寸 (宽 × 高)", st_z:"总高度 (Z)", st_parts:"3MF 对象数", dis_img:"使用自定义图片时暂不可用", cake_l1:"HAPPY", cake_l2:"ANNA", ready:"就绪。", rendering:"更新预览...", generating:"生成3D网格...", done:"完成！", fits:"适配", exceeds:"超出热床" },
+    ja: { t_keychain:"🔑 キーホルダー", t_sign:"🪧 プレート＆スタンプ", t_cake:"🎂 ケーキトッパー", t_letter:"💡 チャンネル文字", t_qr:"📱 3D QRプレート", t_cookie:"🍪 クッキー型", t_paper:"📜 エンボッサー", btn_3mf:"📦 マルチカラー .3MF", btn_stl:"⬇ 統合 .STL", lbl_params:"パラメータ", lbl_preview:"リアルタイム実形状プレビュー", lbl_line1:"テキスト1行目", lbl_line2:"2行目（任意）", lbl_font:"フォント", lbl_icon:"内蔵アイコン", load_ttf:"📂 .TTF 読込", load_svg:"🎨 .SVG 読込", load_img:"🖼 + 画像追加 (PNG/JPG)", clear_img:"✕ 画像クリア", target_w:"幅 mm (0 = 自動)", target_w_hint:"Z厚みを保ったままXYを比例スケーリングします。", cbase:"ベース / 本体", ctext:"文字 / QR", cacc:"縁取り / アクセント", st_dims:"サイズ (幅 × 高)", st_z:"全高 (Z)", st_parts:"3MF オブジェクト", dis_img:"画像使用中は無効", cake_l1:"HAPPY", cake_l2:"ANNA", ready:"準備完了。", rendering:"更新中...", generating:"3Dメッシュ生成中...", done:"完了！", fits:"適合", exceeds:"ベッド超過" }
   };
 
   let activeTab = "keychain";
@@ -3535,6 +4509,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   let printerName = INIT.printer_name || "Orca Printer";
   let customTtfB64 = "";
   let customSvgText = "";
+  let loadedImages = []; // Array of {id, name, imgObj, pos_preset, size_mm, offset_x, offset_y, angle_deg, mask}
   let lang = "en";
   let lastLayers = INIT.initial_preview || [];
   let lastMeta = INIT.initial_meta || {width_mm: 80, height_mm: 28, depth_mm: 3.8, parts_count: 2};
@@ -3550,11 +4525,30 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("t_cake").textContent = d.t_cake;
     document.getElementById("t_letter").textContent = d.t_letter;
     document.getElementById("t_qr").textContent = d.t_qr;
+    document.getElementById("t_cookie").textContent = d.t_cookie;
+    document.getElementById("t_paper").textContent = d.t_paper;
     document.getElementById("btn_3mf").textContent = d.btn_3mf;
     document.getElementById("btn_stl").textContent = d.btn_stl;
     document.getElementById("lbl_params").textContent = d.lbl_params;
     document.getElementById("lbl_preview").textContent = d.lbl_preview;
+    document.getElementById("lbl_line1").textContent = d.lbl_line1;
+    document.getElementById("lbl_line2").textContent = d.lbl_line2;
+    document.getElementById("lbl_font").textContent = d.lbl_font;
+    document.getElementById("lbl_icon").textContent = d.lbl_icon;
+    document.getElementById("txt_load_ttf").textContent = d.load_ttf;
+    document.getElementById("txt_load_svg").textContent = d.load_svg;
+    document.getElementById("txt_load_img").textContent = d.load_img;
+    document.getElementById("btn_clear_img").textContent = d.clear_img;
+    document.getElementById("lbl_target_w").textContent = d.target_w;
+    document.getElementById("lbl_target_w_hint").textContent = d.target_w_hint;
+    document.getElementById("lbl_cbase").textContent = d.cbase;
+    document.getElementById("lbl_ctext").textContent = d.ctext;
+    document.getElementById("lbl_cacc").textContent = d.cacc;
+    document.getElementById("lbl_st_dims").textContent = d.st_dims;
+    document.getElementById("lbl_st_z").textContent = d.st_z;
+    document.getElementById("lbl_st_parts").textContent = d.st_parts;
     document.getElementById("status_txt").textContent = d.ready;
+    updateKeychainSubUI();
     updateBedBadge(lastMeta.width_mm || 0, lastMeta.height_mm || 0);
   }
 
@@ -3579,15 +4573,56 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("kc_batch_hint").classList.toggle("hidden", !isContour);
     document.getElementById("wrap_line2").classList.toggle("hidden", activeTab === "channel_letter" || (activeTab === "keychain" && !isContour));
     const hideIcon = (activeTab === "channel_letter" || activeTab === "qr_plaque" || (activeTab === "keychain" && !isContour));
+    const showImgBtn = (activeTab === "cake_topper" || activeTab === "cookie_cutter" || activeTab === "paper_embosser" || activeTab === "sign" || (activeTab === "keychain" && isContour));
+    const allowMultiCol = (activeTab === "cake_topper" || activeTab === "keychain" || activeTab === "sign");
+    document.getElementById("img_gcol_wrap").classList.toggle("hidden", !allowMultiCol);
     document.getElementById("wrap_icon").classList.toggle("hidden", hideIcon);
     document.getElementById("btn_load_svg").classList.toggle("hidden", hideIcon);
+    document.getElementById("btn_load_img").classList.toggle("hidden", !showImgBtn);
+    const hasImgs = loadedImages.length > 0;
+    document.getElementById("btn_clear_img").classList.toggle("hidden", !(showImgBtn && hasImgs));
+    document.getElementById("img_controls").classList.toggle("hidden", !(showImgBtn && hasImgs));
+    document.getElementById("img_items_list").classList.toggle("hidden", activeTab !== "cake_topper");
+    document.getElementById("img_global_row").classList.toggle("hidden", activeTab === "cake_topper");
+    const cts = document.getElementById("ct_style").value;
+    document.getElementById("ct_age_wrap").classList.toggle("hidden", cts !== "age_banner");
+    document.getElementById("ct_plaque_wrap").classList.toggle("hidden", cts !== "plaque");
+
+    // Disable (never hide!) incompatible Icon / Text inputs while custom image(s) are active; re-enable when cleared
+    const disHint = (I18N[lang] && I18N[lang].dis_img) ? I18N[lang].dis_img : "Disabled while custom image is active";
+    const iconLocked = hasImgs && showImgBtn;
+    const ccShapeVal = document.getElementById("cc_shape").value;
+    const textLocked = hasImgs && (
+      activeTab === "paper_embosser" ||
+      (activeTab === "cookie_cutter" && ccShapeVal !== "contour")
+    );
+
+    const elIcon = document.getElementById("in_icon");
+    const elSvg = document.getElementById("in_svg");
+    const elBtnSvg = document.getElementById("btn_load_svg");
+    elIcon.disabled = iconLocked;
+    elIcon.title = iconLocked ? disHint : "";
+    elSvg.disabled = iconLocked;
+    elBtnSvg.classList.toggle("btn-disabled", iconLocked);
+    elBtnSvg.title = iconLocked ? disHint : "";
+
+    ["in_line1", "in_line2", "in_font", "in_ttf"].forEach(function(id){
+      const el = document.getElementById(id);
+      if(el){ el.disabled = textLocked; el.title = textLocked ? disHint : ""; }
+    });
+    const elBtnTtf = document.getElementById("btn_load_ttf");
+    if(elBtnTtf){
+      elBtnTtf.classList.toggle("btn-disabled", textLocked);
+      elBtnTtf.title = textLocked ? disHint : "";
+    }
+
     if(typeof updateDeleteBtnVisibility === "function") updateDeleteBtnVisibility();
   }
 
   function setTab(tab){
     activeTab = tab;
     document.querySelectorAll(".tab").forEach(function(b){ b.classList.toggle("active", b.dataset.tab === tab); });
-    ["keychain","sign","cake_topper","channel_letter","qr_plaque"].forEach(function(m){
+    ["keychain","sign","cake_topper","channel_letter","qr_plaque","cookie_cutter","paper_embosser"].forEach(function(m){
       document.getElementById("mod_" + m).classList.toggle("hidden", m !== tab);
     });
     document.getElementById("wrap_font").classList.toggle("hidden", tab === "qr_plaque");
@@ -3608,8 +4643,8 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("col_text").value = "#F8FAFC";
       document.getElementById("col_acc").value = "#38BDF8";
     } else if(tab === "cake_topper"){
-      document.getElementById("in_line1").value = "Parabéns";
-      document.getElementById("in_line2").value = "Ana";
+      document.getElementById("in_line1").value = I18N[lang].cake_l1;
+      document.getElementById("in_line2").value = I18N[lang].cake_l2;
       document.getElementById("in_font").value = "script";
       document.getElementById("in_icon").value = "crown";
       document.getElementById("col_base").value = "#FFFFFF";
@@ -3626,6 +4661,22 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("col_base").value = "#FFFFFF";
       document.getElementById("col_text").value = "#0F172A";
       document.getElementById("col_acc").value = "#0284C7";
+    } else if(tab === "cookie_cutter"){
+      document.getElementById("in_line1").value = "BAKERY";
+      document.getElementById("in_line2").value = "";
+      document.getElementById("in_font").value = "rounded";
+      document.getElementById("in_icon").value = "heart";
+      document.getElementById("col_base").value = "#EC4899";
+      document.getElementById("col_text").value = "#F59E0B";
+      document.getElementById("col_acc").value = "#FFFFFF";
+    } else if(tab === "paper_embosser"){
+      document.getElementById("in_line1").value = "EX LIBRIS";
+      document.getElementById("in_line2").value = "SEVENLABS";
+      document.getElementById("in_font").value = "serif";
+      document.getElementById("in_icon").value = "crown";
+      document.getElementById("col_base").value = "#0F172A";
+      document.getElementById("col_text").value = "#0284C7";
+      document.getElementById("col_acc").value = "#F59E0B";
     }
     document.getElementById("in_target_w").value = "0";
     updateKeychainSubUI();
@@ -3792,6 +4843,454 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     updateDeleteBtnVisibility();
   });
 
+
+  function packBoolBitsB64(arr){
+    const nBytes = Math.ceil(arr.length / 8);
+    const bytes = new Uint8Array(nBytes);
+    for(let i=0; i<arr.length; i++){
+      if(arr[i]) bytes[i >> 3] |= (128 >> (i & 7));
+    }
+    let bin = "";
+    for(let i=0; i<bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function rgbToHex(r, g, b){
+    function h2(v){ const s = Math.max(0, Math.min(255, Math.round(v))).toString(16); return s.length < 2 ? "0" + s : s; }
+    return "#" + h2(r) + h2(g) + h2(b);
+  }
+
+  function extractMaskFromImage(imgObj, threshOverride, invertOverride, colorCountOverride){
+    const maxDim = 156;
+    const iw = imgObj.naturalWidth || imgObj.width || 100;
+    const ih = imgObj.naturalHeight || imgObj.height || 100;
+    const sc = Math.min((maxDim - 4) / Math.max(1, iw), (maxDim - 4) / Math.max(1, ih));
+    const dw = Math.max(16, Math.round(iw * sc));
+    const dh = Math.max(16, Math.round(ih * sc));
+    const cw = dw + 4, ch = dh + 4;
+    const off = document.createElement("canvas");
+    off.width = cw; off.height = ch;
+    const ctx = off.getContext("2d");
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.drawImage(imgObj, 2, 2, dw, dh);
+    const idata = ctx.getImageData(0, 0, cw, ch).data;
+
+    const thresh = (threshOverride !== undefined && threshOverride !== null) ? threshOverride : (parseInt(document.getElementById("img_thresh").value, 10) || 165);
+    const invert = (invertOverride !== undefined && invertOverride !== null) ? !!invertOverride : document.getElementById("img_invert").checked;
+    const colorCount = (colorCountOverride !== undefined && colorCountOverride !== null) ? colorCountOverride : 1;
+    if(threshOverride === undefined) document.getElementById("img_thresh_v").textContent = String(thresh);
+
+    // Check transparency ONLY inside the actual drawn image bounds [2..cw-3, 2..ch-3] (NOT the 2px canvas padding!)
+    const borderPts = [[2,2],[cw-3,2],[2,ch-3],[cw-3,ch-3],[cw>>1,2],[cw>>1,ch-3],[2,ch>>1],[cw-3,ch>>1]];
+    let opaqueBorderCnt = 0, sr = 0, sg = 0, sb = 0;
+    borderPts.forEach(function(pt){
+      const k = (pt[1]*cw + pt[0])*4;
+      if(idata[k+3] >= 128){
+        opaqueBorderCnt++;
+        sr += idata[k]; sg += idata[k+1]; sb += idata[k+2];
+      }
+    });
+    const isTransparentPng = (opaqueBorderCnt <= 3);
+
+    // 1. Smart border flood-fill background removal (always removes 2px padding; removes opaque JPG/PNG background & shadows!)
+    const isBg = new Uint8Array(cw * ch);
+    for(let y=0; y<ch; y++){
+      for(let x=0; x<cw; x++){
+        const idx = y * cw + x;
+        if(x < 2 || y < 2 || x >= cw - 2 || y >= ch - 2 || idata[idx*4 + 3] < 96){
+          isBg[idx] = 1;
+        }
+      }
+    }
+
+    if(!isTransparentPng && opaqueBorderCnt > 0){
+      const bgR = sr / opaqueBorderCnt, bgG = sg / opaqueBorderCnt, bgB = sb / opaqueBorderCnt;
+      const bgLum = 0.299*bgR + 0.587*bgG + 0.114*bgB;
+      const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
+      // In Multicolor mode, slider (0..100 or 40..235) directly drives BG Cut tolerance!
+      // In 1-Color mode, use a clean default bgTol=46 so Contrast slider stays dedicated to dark/light detail!
+      const bgTol = (colorCount >= 2)
+        ? Math.max(0, Math.min(165, (thresh <= 100 ? thresh * 1.55 : (thresh - 40) * 0.78)))
+        : 46;
+      if(bgTol > 0){
+        const shadowLumMin = Math.max(70, bgLum - bgTol * 1.25);
+        const q = new Int32Array(cw * ch);
+        let qh = 0, qt = 0;
+        function tryPush(px, py){
+          if(px < 2 || py < 2 || px >= cw - 2 || py >= ch - 2) return;
+          const idx = py * cw + px;
+          if(isBg[idx]) return;
+          const k = idx * 4;
+          const r = idata[k], g = idata[k+1], b = idata[k+2];
+          const d = Math.hypot(r - bgR, g - bgG, b - bgB);
+          const pLum = 0.299*r + 0.587*g + 0.114*b;
+          const pSat = Math.max(r, g, b) - Math.min(r, g, b);
+          const isSoftShadow = (bgSat < 34 && bgLum > 150 && pSat < 30 && pLum >= shadowLumMin);
+          if(d <= bgTol || isSoftShadow){ isBg[idx] = 1; q[qt++] = idx; }
+        }
+        for(let x=2; x<cw-2; x++){ tryPush(x, 2); tryPush(x, ch-3); }
+        for(let y=2; y<ch-2; y++){ tryPush(2, y); tryPush(cw-3, y); }
+        while(qh < qt){
+          const cur = q[qh++];
+          const cx = cur % cw, cy = (cur / cw) | 0;
+          tryPush(cx + 1, cy); tryPush(cx - 1, cy);
+          tryPush(cx, cy + 1); tryPush(cx, cy - 1);
+        }
+      }
+    }
+
+    const sil = new Uint8Array(cw * ch);
+    const det = new Uint8Array(cw * ch);
+    const fgIndices = [];
+    for(let idx=0; idx<cw*ch; idx++){
+      if(isBg[idx]) continue;
+      sil[idx] = 1;
+      fgIndices.push(idx);
+      const k = idx * 4;
+      const lum = 0.299*idata[k] + 0.587*idata[k+1] + 0.114*idata[k+2];
+      if(invert ? (lum > thresh) : (lum < thresh)) det[idx] = 1;
+    }
+
+    // 2. True Multicolor K-Means quantization (2..6 real colors for AMS / ACE Pro!)
+    const colorLayers = [];
+    if(colorCount >= 2 && fgIndices.length >= 20){
+      const K = Math.min(6, Math.max(2, colorCount));
+      // Deterministic farthest-point seeding (K-Means++ deterministic) for crisp distinct hues (eyes, belly, ear, body)
+      const stride = Math.max(1, Math.floor(fgIndices.length / 600));
+      const samples = [];
+      for(let i=0; i<fgIndices.length; i+=stride){
+        const k = fgIndices[i] * 4;
+        samples.push([idata[k], idata[k+1], idata[k+2]]);
+      }
+      const cents = [samples[0].slice()];
+      for(let c=1; c<K; c++){
+        let bestS = samples[0], bestD = -1;
+        for(let i=0; i<samples.length; i++){
+          const s = samples[i];
+          let minD = Infinity;
+          for(let j=0; j<cents.length; j++){
+            const dr=s[0]-cents[j][0], dg=s[1]-cents[j][1], db=s[2]-cents[j][2];
+            const d = dr*dr + dg*dg + db*db;
+            if(d < minD) minD = d;
+          }
+          if(minD > bestD){ bestD = minD; bestS = s; }
+        }
+        cents.push(bestS.slice());
+      }
+      // 7 fast Lloyd iterations on samples
+      for(let it=0; it<7; it++){
+        const sums = cents.map(function(){ return [0,0,0,0]; });
+        for(let i=0; i<samples.length; i++){
+          const s = samples[i];
+          let bestJ = 0, bestD = Infinity;
+          for(let j=0; j<K; j++){
+            const dr=s[0]-cents[j][0], dg=s[1]-cents[j][1], db=s[2]-cents[j][2];
+            const d = dr*dr + dg*dg + db*db;
+            if(d < bestD){ bestD = d; bestJ = j; }
+          }
+          sums[bestJ][0] += s[0]; sums[bestJ][1] += s[1]; sums[bestJ][2] += s[2]; sums[bestJ][3] += 1;
+        }
+        for(let j=0; j<K; j++){
+          if(sums[j][3] > 0){
+            cents[j][0] = sums[j][0]/sums[j][3];
+            cents[j][1] = sums[j][1]/sums[j][3];
+            cents[j][2] = sums[j][2]/sums[j][3];
+          }
+        }
+      }
+      // Assign every foreground pixel to nearest color centroid
+      const labels = new Int8Array(cw * ch);
+      labels.fill(-1);
+      for(let i=0; i<fgIndices.length; i++){
+        const idx = fgIndices[i], k = idx * 4;
+        const r = idata[k], g = idata[k+1], b = idata[k+2];
+        let bestJ = 0, bestD = Infinity;
+        for(let j=0; j<K; j++){
+          const dr=r-cents[j][0], dg=g-cents[j][1], db=b-cents[j][2];
+          const d = dr*dr + dg*dg + db*db;
+          if(d < bestD){ bestD = d; bestJ = j; }
+        }
+        labels[idx] = bestJ;
+      }
+      // 1-pass 3x3 majority despeckle for clean smooth printable regions
+      const cleanLabels = new Int8Array(labels);
+      const cnts = new Int16Array(K);
+      for(let y=1; y<ch-1; y++){
+        for(let x=1; x<cw-1; x++){
+          const idx = y * cw + x;
+          if(labels[idx] < 0) continue;
+          cnts.fill(0);
+          for(let dy=-1; dy<=1; dy++){
+            for(let dx=-1; dx<=1; dx++){
+              const nb = labels[(y+dy)*cw + (x+dx)];
+              if(nb >= 0) cnts[nb]++;
+            }
+          }
+          let maj = labels[idx], majV = cnts[maj];
+          for(let j=0; j<K; j++){ if(cnts[j] > majV){ majV = cnts[j]; maj = j; } }
+          cleanLabels[idx] = maj;
+        }
+      }
+      // Order clusters from lightest to darkest so crisp dark eyes/outlines sit nicely on top in preview
+      const order = cents.map(function(c, j){ return {j: j, lum: 0.299*c[0]+0.587*c[1]+0.114*c[2], hex: rgbToHex(c[0], c[1], c[2])}; });
+      order.sort(function(a, b){ return b.lum - a.lum; });
+      order.forEach(function(o){
+        const m = new Uint8Array(cw * ch);
+        let pxCnt = 0;
+        for(let i=0; i<fgIndices.length; i++){
+          const idx = fgIndices[i];
+          if(cleanLabels[idx] === o.j){ m[idx] = 1; pxCnt++; }
+        }
+        if(pxCnt >= 12){
+          colorLayers.push({ hex: o.hex, mask_b64: packBoolBitsB64(m) });
+        }
+      });
+    }
+
+    return { w: cw, h: ch, silhouette_b64: packBoolBitsB64(sil), detail_b64: packBoolBitsB64(det), color_layers: colorLayers };
+  }
+
+  function renderImageItemsUI(){
+    const listEl = document.getElementById("img_items_list");
+    while(listEl.firstChild) listEl.removeChild(listEl.firstChild);
+    const presets = [
+      ["top_center", "Top Center"], ["top_left", "Top Left"], ["top_right", "Top Right"],
+      ["left", "Left Side"], ["right", "Right Side"], ["bottom_center", "Bottom"], ["center", "Center"]
+    ];
+    loadedImages.forEach(function(item, idx){
+      const row = document.createElement("div");
+      row.style.cssText = "padding:5px 6px;border:1px solid var(--border);border-radius:6px;background:var(--card);";
+
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;";
+      const title = document.createElement("span");
+      title.style.cssText = "font-weight:700;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+      title.textContent = "#" + (idx + 1) + " " + item.name;
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-sm";
+      delBtn.style.cssText = "padding:1px 6px;font-size:10.5px;";
+      delBtn.textContent = "✕";
+      delBtn.addEventListener("click", function(){
+        loadedImages = loadedImages.filter(function(x){ return x.id !== item.id; });
+        renderImageItemsUI();
+        updateKeychainSubUI();
+        schedulePreview();
+      });
+      head.appendChild(title);
+      head.appendChild(delBtn);
+      row.appendChild(head);
+
+      const g1 = document.createElement("div");
+      g1.style.cssText = "display:grid;grid-template-columns:1.4fr 0.8fr 0.7fr 0.7fr 0.7fr;gap:4px;align-items:end;";
+
+      function mkWrap(lblTxt, ctrl){
+        const w = document.createElement("div");
+        const l = document.createElement("label");
+        l.style.cssText = "font-size:10px;margin-bottom:1px;";
+        l.textContent = lblTxt;
+        w.appendChild(l);
+        w.appendChild(ctrl);
+        return w;
+      }
+
+      const sel = document.createElement("select");
+      sel.style.cssText = "padding:3px 4px;font-size:11px;";
+      presets.forEach(function(pr){
+        const o = document.createElement("option");
+        o.value = pr[0]; o.textContent = pr[1];
+        sel.appendChild(o);
+      });
+      sel.value = item.pos_preset;
+      sel.addEventListener("change", function(e){ item.pos_preset = e.target.value; schedulePreview(); });
+
+      function mkNum(val, minV, maxV, stepV, onChg){
+        const inp = document.createElement("input");
+        inp.type = "number"; inp.value = String(val);
+        inp.min = String(minV); inp.max = String(maxV); inp.step = String(stepV);
+        inp.style.cssText = "padding:3px 4px;font-size:11px;";
+        inp.addEventListener("input", function(e){ onChg(parseFloat(e.target.value) || 0); schedulePreview(); });
+        return inp;
+      }
+
+      g1.appendChild(mkWrap("Position", sel));
+      g1.appendChild(mkWrap("Size", mkNum(item.size_mm, 16, 140, 2, function(v){ item.size_mm = v; })));
+      g1.appendChild(mkWrap("X mm", mkNum(item.offset_x, -120, 120, 2, function(v){ item.offset_x = v; })));
+      g1.appendChild(mkWrap("Y mm", mkNum(item.offset_y, -120, 120, 2, function(v){ item.offset_y = v; })));
+      g1.appendChild(mkWrap("Rot°", mkNum(item.angle_deg, -180, 180, 5, function(v){ item.angle_deg = v; })));
+      row.appendChild(g1);
+
+      const g2 = document.createElement("div");
+      g2.style.cssText = "display:grid;grid-template-columns:1.1fr 1.2fr 0.65fr 0.65fr;gap:5px;align-items:center;margin-top:4px;";
+      const colWrap = document.createElement("div");
+      const colLbl = document.createElement("label");
+      colLbl.style.cssText = "font-size:10px;margin-bottom:1px;";
+      colLbl.textContent = "Colors";
+      const colSel = document.createElement("select");
+      colSel.style.cssText = "padding:2px 3px;font-size:10.5px;";
+      [[4,"4 Colors (AMS)"],[5,"5 Colors"],[6,"6 Colors"],[3,"3 Colors"],[2,"2 Colors"],[1,"1-Color Logo"]].forEach(function(op){
+        const o = document.createElement("option"); o.value = String(op[0]); o.textContent = op[1]; colSel.appendChild(o);
+      });
+      colSel.value = String(item.color_count || 4);
+      colSel.addEventListener("change", function(e){
+        item.color_count = parseInt(e.target.value, 10) || 1;
+        item.mask = extractMaskFromImage(item.imgObj, item.color_count >= 2 ? item.bg_cut : item.thresh, item.invert, item.color_count);
+        renderImageItemsUI();
+        schedulePreview();
+      });
+      colWrap.appendChild(colLbl); colWrap.appendChild(colSel);
+      g2.appendChild(colWrap);
+      const isMC = (item.color_count || 1) >= 2;
+      const cWrap = document.createElement("div");
+      const cLbl = document.createElement("label");
+      cLbl.style.cssText = "font-size:10px;margin-bottom:1px;";
+      const cSpan = document.createElement("span");
+      cSpan.textContent = isMC ? (String(item.bg_cut) + "%") : String(item.thresh);
+      const cModeTxt = document.createTextNode(isMC ? "BG Cut (" : "Contrast (");
+      cLbl.appendChild(cModeTxt);
+      cLbl.appendChild(cSpan);
+      cLbl.appendChild(document.createTextNode(")"));
+      const cRng = document.createElement("input");
+      cRng.type = "range";
+      cRng.min = isMC ? "0" : "40";
+      cRng.max = isMC ? "100" : "235";
+      cRng.step = isMC ? "2" : "5";
+      cRng.value = String(isMC ? item.bg_cut : item.thresh);
+      cRng.addEventListener("input", function(e){
+        const v = parseInt(e.target.value, 10) || 0;
+        if((item.color_count || 1) >= 2){
+          item.bg_cut = v;
+          cSpan.textContent = v + "%";
+          item.mask = extractMaskFromImage(item.imgObj, item.bg_cut, item.invert, item.color_count);
+        } else {
+          item.thresh = v;
+          cSpan.textContent = String(v);
+          item.mask = extractMaskFromImage(item.imgObj, item.thresh, item.invert, item.color_count);
+        }
+        schedulePreview();
+      });
+      cWrap.appendChild(cLbl);
+      cWrap.appendChild(cRng);
+
+      function mkChk(labelTxt, checkedVal, onChg){
+        const lb = document.createElement("label");
+        lb.className = "chk";
+        lb.style.cssText = "margin:0;font-size:10.5px;gap:4px;";
+        const cb = document.createElement("input");
+        cb.type = "checkbox"; cb.checked = !!checkedVal;
+        cb.addEventListener("change", function(e){ onChg(e.target.checked); });
+        lb.appendChild(cb);
+        lb.appendChild(document.createTextNode(labelTxt));
+        return lb;
+      }
+
+      const invChk = mkChk("Invert", item.invert, function(v){
+        item.invert = v;
+        item.mask = extractMaskFromImage(item.imgObj, (item.color_count||1)>=2 ? item.bg_cut : item.thresh, item.invert, item.color_count);
+        schedulePreview();
+      });
+      const detChk = mkChk("Detail", item.use_detail, function(v){
+        item.use_detail = v;
+        schedulePreview();
+      });
+      invChk.classList.toggle("hidden", isMC);
+      detChk.classList.toggle("hidden", isMC);
+
+      g2.appendChild(cWrap);
+      g2.appendChild(invChk);
+      g2.appendChild(detChk);
+      row.appendChild(g2);
+      listEl.appendChild(row);
+    });
+    document.getElementById("img_status").textContent = loadedImages.length
+      ? (loadedImages.length + " image(s) active (up to 6 on Cake Topper).")
+      : "";
+  }
+
+  function rebuildImageMask(){
+    const allowMC = (activeTab === "cake_topper" || activeTab === "keychain" || activeTab === "sign");
+    const gCols = allowMC ? (parseInt(document.getElementById("img_gcolors").value, 10) || 4) : 1;
+    const isMC = gCols >= 2;
+    const sl = document.getElementById("img_thresh");
+    if(isMC && sl.max !== "100"){ sl.min = "0"; sl.max = "100"; sl.step = "2"; sl.value = "38"; }
+    else if(!isMC && sl.max !== "235"){ sl.min = "40"; sl.max = "235"; sl.step = "5"; sl.value = "165"; }
+    const gVal = parseInt(sl.value, 10) || (isMC ? 38 : 165);
+    const gInv = document.getElementById("img_invert").checked;
+    document.getElementById("img_thresh_v").textContent = isMC ? (gVal + "%") : String(gVal);
+    document.getElementById("img_thresh_lbl").textContent = isMC ? "BG Cut" : "Contrast";
+    loadedImages.forEach(function(item){
+      if(isMC) item.bg_cut = gVal; else item.thresh = gVal;
+      item.invert = gInv;
+      item.color_count = gCols;
+      item.mask = extractMaskFromImage(item.imgObj, gVal, item.invert, item.color_count);
+    });
+    renderImageItemsUI();
+    updateKeychainSubUI();
+    schedulePreview();
+  }
+
+  document.getElementById("in_img").addEventListener("change", function(e){
+    const files = Array.from(e.target.files || []);
+    if(!files.length) return;
+    const defSize = parseFloat(document.getElementById("img_size").value) || 48;
+    const autoOrder = ["top_center", "top_left", "top_right", "left", "right", "bottom_center"];
+    let pending = files.length;
+    files.forEach(function(f){
+      if(loadedImages.length >= 6){ pending--; return; }
+      const r = new FileReader();
+      r.onload = function(){
+        const img = new Image();
+        img.onload = function(){
+          if(loadedImages.length < 6){
+            // If adding 2nd image and 1st was top_center, shift 1st to top_left and 2nd to top_right for instant balance!
+            let preset = autoOrder[loadedImages.length % autoOrder.length];
+            if(loadedImages.length === 1 && loadedImages[0].pos_preset === "top_center" && loadedImages[0].offset_x === 0){
+              loadedImages[0].pos_preset = "top_left";
+              preset = "top_right";
+            }
+            loadedImages.push({
+              id: Date.now() + Math.random(),
+              name: f.name,
+              imgObj: img,
+              pos_preset: preset,
+              size_mm: defSize,
+              offset_x: 0,
+              offset_y: 0,
+              angle_deg: 0,
+              bg_cut: 38,
+              thresh: 165,
+              invert: document.getElementById("img_invert").checked,
+              use_detail: document.getElementById("img_detail").checked,
+              color_count: (activeTab === "cake_topper" || activeTab === "keychain" || activeTab === "sign") ? (parseInt(document.getElementById("img_gcolors").value, 10) || 4) : 1,
+              mask: extractMaskFromImage(img, ((activeTab === "cake_topper" || activeTab === "keychain" || activeTab === "sign") && (parseInt(document.getElementById("img_gcolors").value, 10) || 4) >= 2) ? 38 : 165, document.getElementById("img_invert").checked, (activeTab === "cake_topper" || activeTab === "keychain" || activeTab === "sign") ? (parseInt(document.getElementById("img_gcolors").value, 10) || 4) : 1)
+            });
+          }
+          pending--;
+          if(pending <= 0){
+            renderImageItemsUI();
+            updateKeychainSubUI();
+            schedulePreview();
+          }
+        };
+        img.src = String(r.result || "");
+      };
+      r.readAsDataURL(f);
+    });
+    e.target.value = "";
+  });
+  document.getElementById("btn_clear_img").addEventListener("click", function(){
+    loadedImages = [];
+    renderImageItemsUI();
+    updateKeychainSubUI();
+    schedulePreview();
+  });
+  document.getElementById("img_thresh").addEventListener("input", rebuildImageMask);
+  document.getElementById("img_invert").addEventListener("change", rebuildImageMask);
+  document.getElementById("img_gcolors").addEventListener("change", rebuildImageMask);
+  document.getElementById("ct_style").addEventListener("change", function(){ updateKeychainSubUI(); schedulePreview(); });
+  document.getElementById("cc_shape").addEventListener("change", function(){ updateKeychainSubUI(); });
+  document.getElementById("cc_mode").addEventListener("change", function(){ updateKeychainSubUI(); });
+
   function collectParams(){
     return {
       module: activeTab,
@@ -3801,6 +5300,19 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       icon_name: document.getElementById("in_icon").value,
       custom_ttf_b64: customTtfB64,
       custom_svg: customSvgText,
+      custom_image: loadedImages.length ? loadedImages[0].mask : null,
+      custom_images: loadedImages.map(function(it){
+        return {
+          w: it.mask.w, h: it.mask.h,
+          silhouette_b64: it.mask.silhouette_b64, detail_b64: it.mask.detail_b64,
+          color_layers: it.mask.color_layers || [],
+          pos_preset: it.pos_preset, size_mm: it.size_mm,
+          offset_x: it.offset_x, offset_y: it.offset_y, angle_deg: it.angle_deg,
+          use_detail: it.use_detail !== undefined ? !!it.use_detail : document.getElementById("img_detail").checked
+        };
+      }),
+      img_size_mm: parseFloat(document.getElementById("img_size").value) || 52,
+      img_use_detail: document.getElementById("img_detail").checked,
       color_base: document.getElementById("col_base").value,
       color_text: document.getElementById("col_text").value,
       color_accent: document.getElementById("col_acc").value,
@@ -3833,6 +5345,9 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       stake_count: parseInt(document.getElementById("ct_stakes").value, 10),
       stake_length_mm: parseFloat(document.getElementById("ct_slen").value),
       stake_offset_x: parseFloat(document.getElementById("ct_soff").value) || 0,
+      ct_style: document.getElementById("ct_style").value,
+      ct_age: document.getElementById("ct_age").value,
+      ct_plaque_shape: document.getElementById("ct_plaque_shape").value,
       face_down_flat: document.getElementById("ct_flat").checked,
       letter_height_mm: parseFloat(document.getElementById("cl_h").value),
       depth_mm: parseFloat(document.getElementById("cl_d").value),
@@ -3849,6 +5364,19 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       wifi_ssid: document.getElementById("qr_ssid").value,
       wifi_pass: document.getElementById("qr_pass").value,
       qr_size_mm: parseFloat(document.getElementById("qr_size").value),
+      cc_mode: document.getElementById("cc_mode").value,
+      cc_shape: document.getElementById("cc_shape").value,
+      cc_size_mm: parseFloat(document.getElementById("cc_size").value),
+      cc_height_mm: parseFloat(document.getElementById("cc_h").value),
+      cc_blade_mm: parseFloat(document.getElementById("cc_blade").value),
+      cc_flange_mm: parseFloat(document.getElementById("cc_flange").value),
+      cc_clearance_mm: parseFloat(document.getElementById("cc_clr").value),
+      cc_relief_mm: parseFloat(document.getElementById("cc_rel").value),
+      pe_format: document.getElementById("pe_format").value,
+      pe_shape: document.getElementById("pe_shape").value,
+      pe_paper: document.getElementById("pe_paper").value,
+      pe_size_mm: parseFloat(document.getElementById("pe_size").value),
+      pe_ring_border: document.getElementById("pe_ring").checked,
       target_width_mm: parseFloat(document.getElementById("in_target_w").value) || 0
     };
   }
@@ -3958,7 +5486,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   document.querySelectorAll("input, select").forEach(function(el){
-    if(el.id !== "in_ttf" && el.id !== "in_svg" && el.id !== "ui_lang" && el.id !== "kc_style" && el.id !== "kc_angle_rng"){
+    if(el.id !== "in_ttf" && el.id !== "in_svg" && el.id !== "in_img" && el.id !== "img_thresh" && el.id !== "img_invert" && el.id !== "img_gcolors" && el.id !== "ct_style" && el.id !== "ui_lang" && el.id !== "kc_style" && el.id !== "kc_angle_rng"){
       el.addEventListener("input", schedulePreview);
       el.addEventListener("change", schedulePreview);
     }
@@ -4056,7 +5584,9 @@ class CustomizerStudioController:
 
     @classmethod
     def render_config_ui(cls, cap: Any = None) -> str:
-        return CONFIG_UI_HTML.replace("__INIT_CFG__", json.dumps(CustomizerConfigStore.load(cap), ensure_ascii=False))
+        cfg = dict(CustomizerConfigStore.load(cap))
+        cfg["app_lang"] = detect_host_printer_bed().get("app_lang", "en")
+        return CONFIG_UI_HTML.replace("__INIT_CFG__", json.dumps(cfg, ensure_ascii=False))
 
     @classmethod
     def _apply_target_width(
@@ -4096,6 +5626,8 @@ class CustomizerStudioController:
         elif mod == "cake_topper": res = CustomizerEngine.build_cake_topper(data, build_3d=build_3d)
         elif mod == "channel_letter": res = CustomizerEngine.build_channel_letter(data, build_3d=build_3d)
         elif mod == "qr_plaque": res = CustomizerEngine.build_qr_plaque(data, build_3d=build_3d)
+        elif mod == "cookie_cutter": res = CustomizerEngine.build_cookie_cutter(data, build_3d=build_3d)
+        elif mod == "paper_embosser": res = CustomizerEngine.build_paper_embosser(data, build_3d=build_3d)
         else: raise ValueError(f"Unknown module: {mod}")
         try:
             tw = float(data.get("target_width_mm", 0.0) or 0.0)
@@ -4331,6 +5863,20 @@ if orca and hasattr(orca, "plugin"):
 # =============================================================================
 # 11. Comprehensive Self-Test Suite (All 5 Modules + 5 Keychain Modes + WYSIWYG)
 # =============================================================================
+def _make_test_image_mask() -> Dict[str, Any]:
+    """Synthetic circular character silhouette + inner star/face detail mask for offline self-test."""
+    w, h = 48, 48
+    yy, xx = np.mgrid[0:h, 0:w]
+    dist = np.hypot(xx - 24.0, yy - 24.0)
+    sil = dist <= 18.0
+    det = ((dist <= 16.0) & (dist >= 13.0)) | (np.hypot(xx - 18.0, yy - 20.0) <= 3.0) | (np.hypot(xx - 30.0, yy - 20.0) <= 3.0)
+    return {
+        "w": w, "h": h,
+        "silhouette_b64": base64.b64encode(np.packbits(sil.astype(np.uint8).ravel()).tobytes()).decode("ascii"),
+        "detail_b64": base64.b64encode(np.packbits(det.astype(np.uint8).ravel()).tobytes()).decode("ascii"),
+    }
+
+
 def _run_self_test() -> None:
     import xml.etree.ElementTree as ET
     t0 = time.perf_counter()
@@ -4344,7 +5890,25 @@ def _run_self_test() -> None:
         ("kc_flexi", lambda: CustomizerEngine.build_keychain({"kc_style": "flexi_articulated", "line1": "LUCIA"})),
         ("kc_beads", lambda: CustomizerEngine.build_keychain({"kc_style": "letter_beads", "line1": "HELENA"})),
         ("sign_stamp", lambda: CustomizerEngine.build_sign({"line1": "SEVENLABS", "line2": "3D", "sign_type": "stamp", "sign_shape": "cloud", "icon_name": "star"})),
+        ("kc_multicolor_img", lambda: CustomizerEngine.build_keychain({"kc_style": "contour_tag", "line1": "Stitch", "shape": "contour", "custom_image": {**_make_test_image_mask(), "color_layers": [{"hex": "#1E4B9E", "mask_b64": _make_test_image_mask()["silhouette_b64"]}, {"hex": "#5EC4D4", "mask_b64": _make_test_image_mask()["detail_b64"]}]}})),
+        ("sign_multicolor_img", lambda: CustomizerEngine.build_sign({"line1": "SEVENLABS", "line2": "3D", "sign_type": "wall", "sign_shape": "rect", "custom_image": {**_make_test_image_mask(), "color_layers": [{"hex": "#0284C7", "mask_b64": _make_test_image_mask()["silhouette_b64"]}, {"hex": "#F59E0B", "mask_b64": _make_test_image_mask()["detail_b64"]}]}})),
         ("cake_3layer", lambda: CustomizerEngine.build_cake_topper({"line1": "Parabéns", "line2": "Ana", "icon_name": "crown", "stake_count": 2})),
+        ("cake_hoop_circle", lambda: CustomizerEngine.build_cake_topper({"ct_style": "hoop_circle", "line1": "Sofia", "line2": "", "icon_name": "crown", "stake_count": 2})),
+        ("cake_age_banner", lambda: CustomizerEngine.build_cake_topper({"ct_style": "age_banner", "ct_age": "15", "line1": "Isabella", "line2": "", "stake_count": 2})),
+        ("cake_plaque_img", lambda: CustomizerEngine.build_cake_topper({"ct_style": "plaque", "ct_plaque_shape": "cloud", "line1": "Lucas", "line2": "", "custom_image": _make_test_image_mask()})),
+        ("cake_multi_char", lambda: CustomizerEngine.build_cake_topper({"ct_style": "layered", "line1": "Parabéns", "line2": "Pedro", "custom_images": [
+            {**_make_test_image_mask(), "pos_preset": "top_left", "size_mm": 38, "angle_deg": -12},
+            {**_make_test_image_mask(), "pos_preset": "top_center", "size_mm": 48, "offset_y": 4},
+            {**_make_test_image_mask(), "pos_preset": "top_right", "size_mm": 38, "angle_deg": 12},
+        ]})),
+        ("cake_rotated_sides", lambda: CustomizerEngine.build_cake_topper({"ct_style": "layered", "line1": "Parabéns", "line2": "Ana", "stake_count": 2, "custom_images": [
+            {**_make_test_image_mask(), "pos_preset": "left", "size_mm": 48, "angle_deg": -35},
+            {**_make_test_image_mask(), "pos_preset": "right", "size_mm": 48, "angle_deg": 65},
+        ]})),
+        ("cookie_kit_2pc", lambda: CustomizerEngine.build_cookie_cutter({"cc_mode": "kit_2pc", "cc_shape": "heart", "line1": "LOVE", "icon_name": "star"})),
+        ("cookie_img_cutter", lambda: CustomizerEngine.build_cookie_cutter({"cc_mode": "kit_2pc", "cc_shape": "auto_image", "line1": "", "custom_image": _make_test_image_mask()})),
+        ("paper_manual_press", lambda: CustomizerEngine.build_paper_embosser({"pe_format": "manual_press", "pe_shape": "round", "pe_paper": "medium", "line1": "EX LIBRIS", "line2": "SEVENLABS"})),
+        ("paper_metal_inserts", lambda: CustomizerEngine.build_paper_embosser({"pe_format": "metal_inserts", "pe_shape": "rect", "pe_paper": "heavy", "line1": "STUDIO 3D", "line2": ""})),
         ("channel_word", lambda: CustomizerEngine.build_channel_letter({"line1": "3D", "letter_height_mm": 80, "include_diffuser": True, "connect_word": True})),
         ("qr_wifi", lambda: CustomizerEngine.build_qr_plaque({"qr_preset": "wifi", "wifi_ssid": "SevenLabs", "wifi_pass": "orca2026", "line1": "WI-FI"})),
     ]
