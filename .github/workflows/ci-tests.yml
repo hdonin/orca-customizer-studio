@@ -1,0 +1,27 @@
+name: CI Self-Test & Low-Risk Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet numpy
+      - run: python3 orca_customizer_studio_any.py
+      - name: Static AST & Low-Risk security check
+        run: |
+          python3 - << 'PY'
+          import ast
+          src = open("orca_customizer_studio_any.py", encoding="utf-8").read()
+          ast.parse(src)
+          for bad in ("urllib", "http.client", "socket", "subprocess", "ctypes", "os.environ", "globals()", ".innerHTML"):
+              assert bad not in src, f"Forbidden token found: {bad}"
+          print("Low-risk audit passed!")
+          PY
