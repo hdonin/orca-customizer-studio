@@ -58,3 +58,8 @@ Single letter or connected multi-letter word lightbox with LED wire hole, back w
 - **Printer-Safe Multicolor `.3MF`:** Auto-centered on your active build plate with `<m:colorgroup>` colors — never overwrites your printer or process presets.
 
 ![Settings & Preferences UI](https://raw.githubusercontent.com/hdonin/orca-customizer-studio/main/img/config.png)
+
+## 🧩 More Plugins by `@sevenlabs3d`
+- **Orca Gridfinity Studio:** Photo-to-Shadowboard tool bins (up to 4 tools), Smart Bins (42 mm / 21 mm Half-Grid / Custom, Efficient Bottom, 45° & Cullenect rails, HSW connectors), Multicolor `.3MF` Batch Labels, and Auto-Split Baseplates ([GitHub](https://github.com/hdonin/orca-gridfinity-studio)).
+- **Orca AI Optimizer Pro:** Offline 3D geometry physics engine + 6 AI providers (including Local AI `Ollama` / `llama.cpp` / LM Studio), G-code Auditor, Filament Doctor, and Pricing Calculator ([GitHub](https://github.com/hdonin/orca-ai-optimizer-pro)).
+- **Orca Honeycomb Storage Wall (HSW) Studio:** Modular wall planner for HSW, openGrid (28 mm), Multiboard (25 mm), and IKEA SKÅDIS (40 mm) with Auto-Split, `STL → Wall` converter, and Multicolor `.3MF` Wall Labels ([GitHub](https://github.com/hdonin/orca-hsw-studio)).
