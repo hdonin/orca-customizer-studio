@@ -5,7 +5,7 @@
 # name = "Orca Customizer Studio"
 # description = "100% offline parametric customizer with live WYSIWYG preview & PNG/JPG/SVG image importer: Keychains & 3D Name Art, Signs & Stamps, Cake Topper Studio 2.0 (Hoops, Age+Name, Plaques, Character Upload), Cookie Cutter & Fondant Embosser Kits, Paper Embosser (Male+Female Dies), Channel Letters/Lightboxes, and 3D QR Plaques."
 # author = "sevenlabs3d"
-# version = "2.0.0"
+# version = "2.1.0"
 # ///
 """
 Orca Customizer Studio — v2.0.0 (by sevenlabs3d)
@@ -37,7 +37,7 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.1.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -2139,6 +2139,180 @@ def _decode_single_custom_image(
     return sil, clayers, det
 
 
+
+def _edt_1d_sq(f: Any) -> Any:
+    """Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher) for 2D array along axis 1."""
+    # Vectorized over rows (axis 0) for blazing speed in pure NumPy!
+    h, w = f.shape
+    out = np.empty((h, w), dtype=np.float32)
+    INF = 1e12
+    for r in range(h):
+        row = f[r]
+        v = [0] * w
+        z = [0.0] * (w + 1)
+        k = 0
+        v[0] = 0
+        z[0] = -INF
+        z[1] = INF
+        for q in range(1, w):
+            fq = float(row[q])
+            if fq >= INF * 0.5:
+                continue
+            while True:
+                vk = v[k]
+                fvk = float(row[vk])
+                s = ((fq + q * q) - (fvk + vk * vk)) / (2.0 * (q - vk))
+                if s <= z[k]:
+                    k -= 1
+                    if k < 0:
+                        k = 0
+                        break
+                else:
+                    break
+            k += 1
+            v[k] = q
+            z[k] = s
+            z[k + 1] = INF
+        k = 0
+        for q in range(w):
+            while z[k + 1] < q:
+                k += 1
+            dq = q - v[k]
+            out[r, q] = dq * dq + float(row[v[k]])
+    return out
+
+
+def _distance_transform_2d(mask: Any, step_mm: float) -> Any:
+    """Exact 2D Euclidean distance (mm) from each True pixel to the nearest False pixel."""
+    INF = np.float32(1e12)
+    f = np.where(mask, INF, np.float32(0.0))
+    d1 = _edt_1d_sq(f)
+    d2 = _edt_1d_sq(d1.T).T
+    return np.sqrt(np.maximum(0.0, d2)) * np.float32(step_mm)
+
+
+def _add_puffy_heightfield_to_mesh(
+    mb: MeshBuilder,
+    mask: Any,
+    x0: float,
+    y0: float,
+    step: float,
+    z_bot: float,
+    z_base_height: float,
+    dome_height: float,
+    dome_radius: float,
+) -> None:
+    """
+    Build a buttery-smooth, watertight 3D pillow/marshmallow domed mesh from a 2D boolean mask:
+    - Computes exact Signed Distance Field (dist_in - dist_out) in O(W*H).
+    - Snaps all perimeter vertices smoothly onto the true SDF=0 curve (eliminates pixel/voxel stair-steps!).
+    - Smooths top dome heightfield with 2-pass 3x3 Gaussian filter for CAD-grade pillow curvature.
+    """
+    h, w = mask.shape
+    if not np.any(mask):
+        return
+    dist_in = _distance_transform_2d(mask, step)
+    dist_out = _distance_transform_2d(~mask, step)
+    sdf_cell = dist_in - dist_out  # >0 inside, <0 outside
+
+    # Vertex-corner SDF (h+1, w+1)
+    sp = np.pad(sdf_cell, 1, mode="edge")
+    sdf_v = 0.25 * (sp[:-1, :-1] + sp[:-1, 1:] + sp[1:, :-1] + sp[1:, 1:])
+
+    # Vertex-corner base XY coordinates
+    gx = x0 + np.arange(w + 1, dtype=np.float32) * step
+    gy = y0 + np.arange(h + 1, dtype=np.float32) * step
+    vx = np.broadcast_to(gx[None, :], (h + 1, w + 1)).copy()
+    vy = np.broadcast_to(gy[:, None], (h + 1, w + 1)).copy()
+
+    # Identify boundary vertices (corners touching both inside and outside cells)
+    mp = np.pad(mask, 1, mode="constant", constant_values=False)
+    n_in = mp[:-1, :-1].astype(np.uint8) + mp[:-1, 1:].astype(np.uint8) + mp[1:, :-1].astype(np.uint8) + mp[1:, 1:].astype(np.uint8)
+    is_bnd = (n_in > 0) & (n_in < 4)
+
+    # Project boundary vertices smoothly onto the exact SDF=0 isosurface (clamped to +-0.46*step so no quad flips!)
+    gx_sdf = np.zeros_like(sdf_v)
+    gy_sdf = np.zeros_like(sdf_v)
+    gx_sdf[:, 1:-1] = (sdf_v[:, 2:] - sdf_v[:, :-2]) / (2.0 * step)
+    gy_sdf[1:-1, :] = (sdf_v[2:, :] - sdf_v[:-2, :]) / (2.0 * step)
+    gmag2 = gx_sdf * gx_sdf + gy_sdf * gy_sdf + np.float32(1e-6)
+    dx_snap = np.clip(-sdf_v * gx_sdf / gmag2, -0.44 * step, 0.44 * step)
+    dy_snap = np.clip(-sdf_v * gy_sdf / gmag2, -0.44 * step, 0.44 * step)
+    vx = np.where(is_bnd, vx + dx_snap, vx)
+    vy = np.where(is_bnd, vy + dy_snap, vy)
+
+    # 2-pass tangent smoothing along boundary vertices for razor-smooth curved outlines
+    for _ in range(2):
+        vxp = np.pad(vx, 1, mode="edge")
+        vyp = np.pad(vy, 1, mode="edge")
+        bp = np.pad(is_bnd, 1, mode="constant", constant_values=False)
+        cnt = bp[:-2, 1:-1].astype(np.float32) + bp[2:, 1:-1] + bp[1:-1, :-2] + bp[1:-1, 2:] + bp[:-2, :-2] + bp[:-2, 2:] + bp[2:, :-2] + bp[2:, 2:]
+        sx = vxp[:-2, 1:-1]*bp[:-2, 1:-1] + vxp[2:, 1:-1]*bp[2:, 1:-1] + vxp[1:-1, :-2]*bp[1:-1, :-2] + vxp[1:-1, 2:]*bp[1:-1, 2:] + vxp[:-2, :-2]*bp[:-2, :-2] + vxp[:-2, 2:]*bp[:-2, 2:] + vxp[2:, :-2]*bp[2:, :-2] + vxp[2:, 2:]*bp[2:, 2:]
+        sy = vyp[:-2, 1:-1]*bp[:-2, 1:-1] + vyp[2:, 1:-1]*bp[2:, 1:-1] + vyp[1:-1, :-2]*bp[1:-1, :-2] + vyp[1:-1, 2:]*bp[1:-1, 2:] + vyp[:-2, :-2]*bp[:-2, :-2] + vyp[:-2, 2:]*bp[:-2, 2:] + vyp[2:, :-2]*bp[2:, :-2] + vyp[2:, 2:]*bp[2:, 2:]
+        ok = is_bnd & (cnt > 0)
+        vx = np.where(ok, 0.55 * vx + 0.45 * (sx / np.maximum(cnt, 1.0)), vx)
+        vy = np.where(ok, 0.55 * vy + 0.45 * (sy / np.maximum(cnt, 1.0)), vy)
+
+    # Smooth elliptical pillow heightfield (zeroed cleanly at boundary vertices)
+    dv = np.where(is_bnd, np.float32(0.0), np.maximum(np.float32(0.0), sdf_v))
+    u = np.clip(dv / max(0.25, float(dome_radius)), 0.0, 1.0)
+    dome = np.sqrt(np.maximum(0.0, 1.0 - (1.0 - u) ** 2))
+    # 2-pass Gaussian smoothing on interior dome heights for buttery specular highlights
+    for _ in range(2):
+        dp = np.pad(dome, 1, mode="edge")
+        sm = (
+            dp[1:-1, 1:-1] * 4.0
+            + (dp[:-2, 1:-1] + dp[2:, 1:-1] + dp[1:-1, :-2] + dp[1:-1, 2:]) * 2.0
+            + (dp[:-2, :-2] + dp[:-2, 2:] + dp[2:, :-2] + dp[2:, 2:])
+        ) / 16.0
+        dome = np.where(n_in == 4, sm, dome)
+    z_top = z_bot + z_base_height + dome_height * dome
+
+    ys_i, xs_i = np.nonzero(mask)
+    if len(ys_i) == 0:
+        return
+
+    # Corner coordinates of every active cell (using smoothed vx, vy!)
+    p00 = np.stack([vx[ys_i, xs_i], vy[ys_i, xs_i], z_top[ys_i, xs_i]], 1)
+    p10 = np.stack([vx[ys_i, xs_i + 1], vy[ys_i, xs_i + 1], z_top[ys_i, xs_i + 1]], 1)
+    p11 = np.stack([vx[ys_i + 1, xs_i + 1], vy[ys_i + 1, xs_i + 1], z_top[ys_i + 1, xs_i + 1]], 1)
+    p01 = np.stack([vx[ys_i + 1, xs_i], vy[ys_i + 1, xs_i], z_top[ys_i + 1, xs_i]], 1)
+
+    zb = np.full(len(ys_i), z_bot, dtype=np.float32)
+    b00 = np.stack([vx[ys_i, xs_i], vy[ys_i, xs_i], zb], 1)
+    b10 = np.stack([vx[ys_i, xs_i + 1], vy[ys_i, xs_i + 1], zb], 1)
+    b11 = np.stack([vx[ys_i + 1, xs_i + 1], vy[ys_i + 1, xs_i + 1], zb], 1)
+    b01 = np.stack([vx[ys_i + 1, xs_i], vy[ys_i + 1, xs_i], zb], 1)
+
+    tris_list = [
+        np.stack([p00, p10, p11], 1), np.stack([p00, p11, p01], 1),
+        np.stack([b00, b11, b10], 1), np.stack([b00, b01, b11], 1),
+    ]
+
+    # Watertight perimeter skirt walls using the EXACT same smoothed boundary (vx, vy)
+    ins_pad = mp
+    for (dy_o, dx_o, a_dy, a_dx, b_dy, b_dx) in [
+        (-1, 0, 0, 0, 0, 1),   # South: (y,x) -> (y,x+1)
+        (1, 0, 1, 1, 1, 0),    # North: (y+1,x+1) -> (y+1,x)
+        (0, -1, 1, 0, 0, 0),   # West:  (y+1,x) -> (y,x)
+        (0, 1, 0, 1, 1, 1),    # East:  (y,x+1) -> (y+1,x+1)
+    ]:
+        nbr = ins_pad[1 + dy_o : h + 1 + dy_o, 1 + dx_o : w + 1 + dx_o]
+        ey, ex = np.nonzero(mask & (~nbr))
+        if len(ey):
+            zbe = np.full(len(ey), z_bot, dtype=np.float32)
+            ay, ax = ey + a_dy, ex + a_dx
+            by, bx = ey + b_dy, ex + b_dx
+            ab = np.stack([vx[ay, ax], vy[ay, ax], zbe], 1)
+            bb = np.stack([vx[by, bx], vy[by, bx], zbe], 1)
+            at = np.stack([vx[ay, ax], vy[ay, ax], z_top[ay, ax]], 1)
+            bt = np.stack([vx[by, bx], vy[by, bx], z_top[by, bx]], 1)
+            tris_list.append(np.stack([ab, bb, bt], 1))
+            tris_list.append(np.stack([ab, bt, at], 1))
+
+    mb._chunks.append(np.concatenate(tris_list, axis=0).astype(np.float32))
+
+
 class CustomizerEngine:
     """Generates multicolor multi-object 3MF assemblies, STLs & exact WYSIWYG 2D vector previews."""
 
@@ -2466,6 +2640,150 @@ class CustomizerEngine:
             return parts, meta, preview
 
         # --- STYLE 4: Articulated Flexi Print-in-Place Keychain (Foto 4 LUCIA/JAVI/ALBERTO) ---
+        # --- STYLE 6 (v2.1.0): True Continuous 3D Pillow-Dome Bubble Name Keychain ---
+        if kc_style == "bubble_curved":
+            nm = line1_raw.split(",")[0].strip() or "Emily"
+            fh = max(12.0, min(32.0, float(p.get("font_height_mm", 18.0))))
+            margin = max(2.4, min(8.0, float(p.get("margin_mm", 3.6))))
+            base_h = max(3.0, min(8.0, float(p.get("base_thickness_mm", 3.8))))
+            text_h = max(1.8, min(5.0, float(p.get("text_height_mm", 3.0))))
+            hole_dia = max(2.8, min(8.0, float(p.get("hole_dia_mm", 4.5))))
+            curve_deg = max(8.0, min(65.0, float(p.get("kc_curve_deg", 24.0))))
+            eff_font = font_style if font_style else "rounded"
+
+            def _chaikin_smooth_ring(ring, passes=2):
+                pts = list(ring)
+                for _ in range(passes):
+                    if len(pts) < 4:
+                        break
+                    nxt = []
+                    n = len(pts)
+                    for i in range(n):
+                        a, b = pts[i], pts[(i + 1) % n]
+                        nxt.append((a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25))
+                        nxt.append((a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75))
+                    pts = nxt
+                return pts
+
+            # Measure each character's real width so letters NEVER fuse!
+            chars = list(nm[:16])
+            gap_mm = max(1.8, fh * 0.16)
+            char_entries: List[Tuple[List[Shape2D], float, float]] = []
+            total_arc = 0.0
+            for ch in chars:
+                if ch == " ":
+                    char_entries.append(([], fh * 0.45, fh))
+                    total_arc += fh * 0.45 + gap_mm
+                else:
+                    cs, cw, chh = layout_multiline_text(ch, "", fh, eff_font, custom_ttf)
+                    w_real = max(cw, fh * 0.28)
+                    char_entries.append((cs, w_real, max(chh, fh * 0.5)))
+                    total_arc += w_real + gap_mm
+            total_arc = max(fh * 1.4, total_arc - gap_mm)
+
+            rad_span = math.radians(curve_deg)
+            radius = total_arc / max(0.12, rad_span)
+            text_shapes: List[Shape2D] = []
+            cursor = -total_arc * 0.5
+            for cs, cw, chh in char_entries:
+                mid_s = cursor + cw * 0.5
+                cursor += cw + gap_mm
+                if not cs:
+                    continue
+                ang = -(mid_s / max(1.0, radius))
+                cb = _shapes_bounds(cs)
+                cs_c = _translate_shapes(cs, -(cb[0] + cb[2]) * 0.5, -(cb[1] + cb[3]) * 0.5)
+                cs_r = _rotate_shapes(cs_c, math.degrees(ang))
+                px = radius * math.sin(-ang)
+                py = radius * (math.cos(ang) - 1.0)
+                text_shapes.extend(_translate_shapes(cs_r, px, py))
+
+            if not text_shapes:
+                rt, tw, th = layout_multiline_text(nm, "", fh, eff_font, custom_ttf)
+                text_shapes = _translate_shapes(rt, -tw * 0.5, -th * 0.5)
+
+            raw_bubble = compute_offset_shapes(text_shapes, margin + 2.0)
+            bubble_outer = [(_chaikin_smooth_ring(sh[0], 3), []) for sh in raw_bubble if len(sh[0]) >= 4]
+            if not bubble_outer:
+                b = _shapes_bounds(text_shapes)
+                bubble_outer = [(make_rounded_rect_ring(b[0]-margin, b[1]-margin, b[2]+margin, b[3]+margin, margin), [])]
+            bb = _shapes_bounds(bubble_outer)
+
+            left_pts = [pt for sh in text_shapes for pt in sh[0] if pt[0] <= bb[0] + margin + fh * 1.1]
+            lug_cy = (min(pt[1] for pt in left_pts) + max(pt[1] for pt in left_pts)) * 0.5 if left_pts else (bb[1] + bb[3]) * 0.5
+            lug_r = max(hole_dia * 0.5 + 2.8, 5.2)
+            lug_cx = bb[0] - lug_r * 0.30
+            lug_shape: Shape2D = (make_circle_ring(lug_cx, lug_cy, lug_r, 32), [list(reversed(make_circle_ring(lug_cx, lug_cy, hole_dia * 0.5, 24)))])
+
+            parts_out: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = []
+            prev_out: List[Dict[str, Any]] = []
+            if build_3d:
+                # Rasterize on a fine continuous 2D grid (~0.42mm/px) and compute EXACT 2D Euclidean Distance Fields!
+                fb_all = _shapes_bounds(bubble_outer + [lug_shape])
+                pad_g = 2.0
+                gx0, gy0 = fb_all[0] - pad_g, fb_all[1] - pad_g
+                gx1, gy1 = fb_all[2] + pad_g, fb_all[3] + pad_g
+                step = max(0.28, min(0.42, max(gx1 - gx0, gy1 - gy0) / 270.0))
+                gw = max(16, int(math.ceil((gx1 - gx0) / step)))
+                gh = max(16, int(math.ceil((gy1 - gy0) / step)))
+                xs_c = gx0 + (np.arange(gw, dtype=np.float32) + 0.5) * step
+                ys_c = gy0 + (np.arange(gh, dtype=np.float32) + 0.5) * step
+
+                def _raster_shapes(sh_list: List[Shape2D]) -> Any:
+                    m = np.zeros((gh, gw), dtype=bool)
+                    gxx = xs_c[None, :]
+                    gyy = ys_c[:, None]
+                    for outer_r, h_list in sh_list:
+                        om = np.zeros((gh, gw), dtype=bool)
+                        for ring in [outer_r] + list(h_list):
+                            n_r = len(ring)
+                            for i in range(n_r):
+                                x1, y1 = ring[i]
+                                x2, y2 = ring[(i + 1) % n_r]
+                                cond = (y1 > gyy) != (y2 > gyy)
+                                if np.any(cond):
+                                    x_int = x1 + (gyy - y1) * (x2 - x1) / ((y2 - y1) + 1e-12)
+                                    om ^= cond & (gxx < x_int)
+                        m |= om
+                    return m
+
+                # 1. Puffy Cloud Base + Integrated Keyring Lug (smooth domed outer edge!)
+                base_mask = _raster_shapes(bubble_outer + [lug_shape])
+                # Punch clean keyring through-hole
+                hole_r2 = (hole_dia * 0.5) ** 2
+                base_mask &= (((xs_c[None, :] - lug_cx) ** 2 + (ys_c[:, None] - lug_cy) ** 2) >= hole_r2)
+                mb_base = MeshBuilder()
+                _add_puffy_heightfield_to_mesh(
+                    mb_base, base_mask, gx0, gy0, step,
+                    z_bot=0.0, z_base_height=base_h * 0.62, dome_height=base_h * 0.38, dome_radius=min(2.6, margin * 0.75)
+                )
+
+                # 2. True Marshmallow / Pillow-Domed 3D Letters!
+                txt_mask = _raster_shapes(text_shapes)
+                # Slightly plump individual strokes by 1 pixel (~0.4mm) ONLY if gap stays clean
+                dist_txt = _distance_transform_2d(txt_mask, step)
+                max_d = float(dist_txt.max()) if dist_txt.size else 1.5
+                mb_txt = MeshBuilder()
+                _add_puffy_heightfield_to_mesh(
+                    mb_txt, txt_mask, gx0, gy0, step,
+                    z_bot=base_h - 0.35, z_base_height=0.55, dome_height=text_h, dome_radius=max(1.2, min(3.2, max_d * 0.92))
+                )
+
+                parts_out = [
+                    ("Bubble_Puffy_Base", mb_base, c_base, (0.0, 0.0, 0.0)),
+                    ("Bubble_Puffy_Letters", mb_txt, c_text, (0.0, 0.0, 0.0)),
+                ]
+            prev_out.append(_pack_preview_layer("Keyring Lug", c_base, [lug_shape]))
+            prev_out.append(_pack_preview_layer("Bubble Base", c_base, bubble_outer))
+            prev_out.append(_pack_preview_layer("Bubble Letters", c_text, text_shapes))
+            fb = _shapes_bounds(bubble_outer + [lug_shape])
+            meta = {
+                "width_mm": round(fb[2] - fb[0], 1), "height_mm": round(fb[3] - fb[1], 1), "depth_mm": round(base_h + text_h, 1),
+                "parts_count": len(parts_out) if build_3d else len(prev_out),
+                "triangles": sum(m.triangle_count() for _, m, _, _ in parts_out),
+            }
+            return parts_out, meta, prev_out
+
         if kc_style == "flexi_articulated":
             word = re.sub(r"\s+", "", line1_raw.split(",")[0].strip().upper())[:12] or "LUCIA"
             blk_h = max(12.0, min(26.0, float(p.get("font_height_mm", 15.0)) * 1.15))
@@ -3651,6 +3969,281 @@ class CustomizerEngine:
 # =============================================================================
 # 8. Config Store & Live OrcaSlicer Printer Bed Sync (100% Read-Only)
 # =============================================================================
+
+    # =========================================================================
+    # STUDIO 8 (v2.1.0): Parametric Box & Card Case (Dovetail Sliding Lid + .3MF)
+    # =========================================================================
+    @staticmethod
+    def build_parametric_box(p: Dict[str, Any], build_3d: bool = True) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any], List[Dict[str, Any]]]:
+        """Parametric sliding-lid box / card case / mini keychain case with multicolor .3MF lid text."""
+        line1 = str(p.get("line1", "CARDS")).strip()
+        line2 = str(p.get("line2", "")).strip()
+        font_style = str(p.get("font_style", "bold"))
+        custom_ttf = str(p.get("custom_ttf_b64", ""))
+        icon_name = str(p.get("icon_name", "none"))
+        c_base = str(p.get("color_base", "#1E293B"))
+        c_lid = str(p.get("color_accent", "#3B82F6"))
+        c_text = str(p.get("color_text", "#F8FAFC"))
+
+        bw = max(28.0, min(200.0, float(p.get("box_w_mm", 74.0))))
+        bd = max(24.0, min(160.0, float(p.get("box_d_mm", 102.0))))
+        bh = max(12.0, min(80.0, float(p.get("box_h_mm", 26.0))))
+        wall = max(1.6, min(3.6, float(p.get("box_wall_mm", 2.2))))
+        div_x = max(1, min(4, int(p.get("box_div_x", 1))))
+        div_y = max(1, min(3, int(p.get("box_div_y", 1))))
+        keychain_loop = bool(p.get("box_keychain", False))
+        clr = 0.28
+        lid_t = 2.4
+        rail_h = 3.0
+        floor_t = max(1.6, wall * 0.85)
+
+        # Lid dimensions (slides from front -Y into grooved side walls)
+        lid_w = bw - 2.0 * wall - 2.0 * clr + 1.4
+        lid_d = bd - wall - clr
+        lid_off_x = bw + 12.0
+
+        # Build lid artwork (centered on lid)
+        art_shapes: List[Shape2D] = []
+        if line1 or line2:
+            fh = max(5.0, min(18.0, min(lid_w, lid_d) * 0.18))
+            raw_t, tw, th = layout_multiline_text(line1, line2, fh, font_style, custom_ttf)
+            max_tw = lid_w * 0.78
+            if tw > max_tw and tw > 1e-3:
+                sc = max_tw / tw
+                raw_t = _scale_shapes(raw_t, sc, sc)
+                tw *= sc; th *= sc
+            art_shapes.extend(_translate_shapes(raw_t, -tw * 0.5, -th * 0.5))
+        if icon_name and icon_name != "none":
+            ic = make_builtin_icon_shapes(icon_name, min(lid_w, lid_d) * 0.24)
+            if art_shapes and ic:
+                tb = _shapes_bounds(art_shapes)
+                ic = _translate_shapes(ic, 0.0, (tb[3] - tb[1]) * 0.5 + min(lid_w, lid_d) * 0.16)
+            art_shapes.extend(ic)
+
+        parts_out: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = []
+        if build_3d:
+            mb_box = MeshBuilder()
+            # Floor
+            mb_box.add_box(0.0, 0.0, 0.0, bw, bd, floor_t)
+            # Left, Right, Back walls up to full height
+            mb_box.add_box(0.0, 0.0, floor_t, wall, bd, bh)
+            mb_box.add_box(bw - wall, 0.0, floor_t, bw, bd, bh)
+            mb_box.add_box(wall, bd - wall, floor_t, bw - wall, bd, bh)
+            # Front wall stops below lid sliding slot so lid slides in cleanly!
+            front_h = max(floor_t + 3.0, bh - lid_t - 0.5)
+            mb_box.add_box(wall, 0.0, floor_t, bw - wall, wall, front_h)
+            # Inner top lip rails on left & right walls to retain sliding lid
+            mb_box.add_box(wall, wall, bh - 1.2, wall + 1.0, bd - wall, bh)
+            mb_box.add_box(bw - wall - 1.0, wall, bh - 1.2, bw - wall, bd - wall, bh)
+            # Internal dividers
+            div_t = max(1.2, wall * 0.65)
+            div_top = max(floor_t + 2.0, front_h - 1.0)
+            in_w = bw - 2.0 * wall
+            in_d = bd - 2.0 * wall
+            for i in range(1, div_x):
+                dx = wall + in_w * (i / div_x)
+                mb_box.add_box(dx - div_t * 0.5, wall, floor_t, dx + div_t * 0.5, bd - wall, div_top)
+            for j in range(1, div_y):
+                dy = wall + in_d * (j / div_y)
+                mb_box.add_box(wall, dy - div_t * 0.5, floor_t, bw - wall, dy + div_t * 0.5, div_top)
+            if keychain_loop:
+                lug_s: Shape2D = (
+                    make_circle_ring(bw * 0.5, bd + 3.5, 5.2, 24),
+                    [list(reversed(make_circle_ring(bw * 0.5, bd + 3.5, 2.3, 18)))],
+                )
+                mb_box.add_extruded_shape(lug_s[0], lug_s[1], 0.0, min(bh, 6.0))
+
+            # Sliding Lid (printed flat side-by-side)
+            mb_lid = MeshBuilder()
+            mb_lid.add_box(0.0, 0.0, 0.0, lid_w, lid_d, lid_t)
+            # Subtle front thumb grip bar on lid
+            mb_lid.add_box(lid_w * 0.28, 3.0, lid_t, lid_w * 0.72, 5.4, lid_t + 0.9)
+
+            parts_out.append(("Parametric_Box_Body", mb_box, c_base, (0.0, 0.0, 0.0)))
+            parts_out.append(("Parametric_Box_Lid", mb_lid, c_lid, (lid_off_x, 0.0, 0.0)))
+            if art_shapes:
+                mb_art = MeshBuilder()
+                shifted = _translate_shapes(art_shapes, lid_w * 0.5, lid_d * 0.54)
+                for s in shifted:
+                    mb_art.add_extruded_shape(s[0], s[1], lid_t, lid_t + 0.8)
+                parts_out.append(("Parametric_Lid_Artwork", mb_art, c_text, (lid_off_x, 0.0, 0.0)))
+
+        # WYSIWYG 2D preview (box + dividers + optional keychain loop on left, sliding lid + artwork on right)
+        box_outer = make_rounded_rect_ring(0.0, 0.0, bw, bd, 2.0)
+        box_inner = list(reversed(make_rounded_rect_ring(wall, wall, bw - wall, bd - wall, 1.0)))
+        box_shapes_prev: List[Shape2D] = [(box_outer, [box_inner])]
+        div_t_p = max(1.2, wall * 0.65)
+        in_w_p = bw - 2.0 * wall
+        in_d_p = bd - 2.0 * wall
+        for i in range(1, div_x):
+            dx = wall + in_w_p * (i / div_x)
+            box_shapes_prev.append(([(dx - div_t_p * 0.5, wall), (dx + div_t_p * 0.5, wall), (dx + div_t_p * 0.5, bd - wall), (dx - div_t_p * 0.5, bd - wall)], []))
+        for j in range(1, div_y):
+            dy = wall + in_d_p * (j / div_y)
+            box_shapes_prev.append(([(wall, dy - div_t_p * 0.5), (bw - wall, dy - div_t_p * 0.5), (bw - wall, dy + div_t_p * 0.5), (wall, dy + div_t_p * 0.5)], []))
+        if keychain_loop:
+            box_shapes_prev.append((
+                make_circle_ring(bw * 0.5, bd + 3.5, 5.2, 24),
+                [list(reversed(make_circle_ring(bw * 0.5, bd + 3.5, 2.3, 18)))],
+            ))
+        lid_rect = make_rounded_rect_ring(lid_off_x, 0.0, lid_off_x + lid_w, lid_d, 1.5)
+        prev_out: List[Dict[str, Any]] = [
+            _pack_preview_layer("Box Body", c_base, box_shapes_prev),
+            _pack_preview_layer("Sliding Lid", c_lid, [(lid_rect, [])]),
+        ]
+        if art_shapes:
+            prev_out.append(_pack_preview_layer("Lid Artwork", c_text, _translate_shapes(art_shapes, lid_off_x + lid_w * 0.5, lid_d * 0.54)))
+        meta = {
+            "width_mm": round(bw + 12.0 + lid_w, 1),
+            "height_mm": round(bd + (8.5 if keychain_loop else 0.0), 1),
+            "depth_mm": round(bh, 1),
+            "parts_count": len(parts_out) if build_3d else len(prev_out),
+            "triangles": sum(m.triangle_count() for _, m, _, _ in parts_out),
+        }
+        return parts_out, meta, prev_out
+
+    # =========================================================================
+    # STUDIO 9 (v2.1.0): Parametric Wall Art (Waveforms) & Cross-Stitch Grid
+    # =========================================================================
+    @staticmethod
+    def build_wall_art(p: Dict[str, Any], build_3d: bool = True) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any], List[Dict[str, Any]]]:
+        """Parametric 3D Sinusoidal Waveforms Wall Art OR Cross-Stitch Embroidery Grid Frame."""
+        wa_mode = str(p.get("wa_mode", "waveforms"))  # waveforms | cross_stitch
+        ww = max(50.0, min(240.0, float(p.get("wa_w_mm", 140.0))))
+        wh = max(50.0, min(240.0, float(p.get("wa_h_mm", 110.0))))
+        c_frame = str(p.get("color_base", "#0F172A"))
+        c_art = str(p.get("color_text", "#38BDF8"))
+        c_acc = str(p.get("color_accent", "#F59E0B"))
+
+        parts_out: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = []
+        prev_out: List[Dict[str, Any]] = []
+
+        if wa_mode == "cross_stitch":
+            # Parametric Cross-Stitch / Embroidery Grid Frame (cell-by-cell watertight -> 0 open edges!)
+            pitch = max(2.8, min(8.0, float(p.get("wa_pitch_mm", 4.2))))
+            frame_w = 6.0
+            grid_t = 2.0
+            frame_h = 3.6
+            hole_s = max(1.4, pitch * 0.56)
+            in_w = max(pitch * 3.0, ww - 2.0 * frame_w)
+            in_h = max(pitch * 3.0, wh - 2.0 * frame_w)
+            cols = max(3, min(32, int(in_w // pitch)))
+            rows = max(3, min(32, int(in_h // pitch)))
+            actual_w = cols * pitch + 2.0 * frame_w
+            actual_h = rows * pitch + 2.0 * frame_w
+
+            if build_3d:
+                mb_grid = MeshBuilder()
+                for c in range(cols):
+                    for r in range(rows):
+                        x0 = frame_w + c * pitch
+                        y0 = frame_w + r * pitch
+                        x1, y1 = x0 + pitch, y0 + pitch
+                        pad = (pitch - hole_s) * 0.5
+                        outer_c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                        inner_c = list(reversed([(x0 + pad, y0 + pad), (x1 - pad, y0 + pad), (x1 - pad, y1 - pad), (x0 + pad, y1 - pad)]))
+                        mb_grid.add_extruded_shape(outer_c, [inner_c], 0.0, grid_t)
+                mb_frame = MeshBuilder()
+                # 4 solid outer frame bars + top hanging loop
+                mb_frame.add_box(0.0, 0.0, 0.0, actual_w, frame_w, frame_h)
+                mb_frame.add_box(0.0, actual_h - frame_w, 0.0, actual_w, actual_h, frame_h)
+                mb_frame.add_box(0.0, frame_w, 0.0, frame_w, actual_h - frame_w, frame_h)
+                mb_frame.add_box(actual_w - frame_w, frame_w, 0.0, actual_w, actual_h - frame_w, frame_h)
+                loop_s: Shape2D = (
+                    make_circle_ring(actual_w * 0.5, actual_h + 4.0, 6.0, 24),
+                    [list(reversed(make_circle_ring(actual_w * 0.5, actual_h + 4.0, 2.8, 18)))],
+                )
+                mb_frame.add_extruded_shape(loop_s[0], loop_s[1], 0.0, frame_h)
+                parts_out = [
+                    ("CrossStitch_Grid", mb_grid, c_art, (0.0, 0.0, 0.0)),
+                    ("CrossStitch_Frame", mb_frame, c_frame, (0.0, 0.0, 0.0)),
+                ]
+
+            f_out = make_rounded_rect_ring(0.0, 0.0, actual_w, actual_h, 2.0)
+            f_in = list(reversed(make_rounded_rect_ring(frame_w, frame_w, actual_w - frame_w, actual_h - frame_w, 0.8)))
+            prev_out.append(_pack_preview_layer("Frame", c_frame, [(f_out, [f_in])]))
+            # Sample grid lines in preview
+            cell_prev: List[Shape2D] = []
+            for c in range(0, cols, max(1, cols // 12)):
+                x0 = frame_w + c * pitch
+                cell_prev.append(([(x0, frame_w), (x0 + 0.9, frame_w), (x0 + 0.9, actual_h - frame_w), (x0, actual_h - frame_w)], []))
+            for r in range(0, rows, max(1, rows // 12)):
+                y0 = frame_w + r * pitch
+                cell_prev.append(([(frame_w, y0), (actual_w - frame_w, y0), (actual_w - frame_w, y0 + 0.9), (frame_w, y0 + 0.9)], []))
+            prev_out.append(_pack_preview_layer(f"Grid ({cols}x{rows})", c_art, cell_prev))
+            meta = {
+                "width_mm": round(actual_w, 1), "height_mm": round(actual_h + 10.0, 1), "depth_mm": round(frame_h, 1),
+                "parts_count": len(parts_out) if build_3d else len(prev_out),
+                "triangles": sum(m.triangle_count() for _, m, _, _ in parts_out),
+            }
+            return parts_out, meta, prev_out
+
+        # Mode: Sinusoidal Waveforms 3D Ribbed Wall Art
+        n_ribs = max(6, min(26, int(p.get("wa_ribs", 14))))
+        freq = max(0.5, min(5.0, float(p.get("wa_freq", 1.8))))
+        amp_mm = max(2.0, min(14.0, float(p.get("wa_amp_mm", 7.0))))
+        frame_w = 5.5
+        back_t = 2.0
+        frame_h = back_t + amp_mm + 2.4
+        in_w = ww - 2.0 * frame_w
+        in_h = wh - 2.0 * frame_w
+        pitch_y = in_h / n_ribs
+        rib_t = max(1.6, pitch_y * 0.54)
+        segs_x = 24
+
+        rib_preview: List[Shape2D] = []
+        if build_3d:
+            mb_frame = MeshBuilder()
+            mb_frame.add_box(0.0, 0.0, 0.0, ww, wh, back_t)
+            mb_frame.add_box(0.0, 0.0, back_t, ww, frame_w, frame_h)
+            mb_frame.add_box(0.0, wh - frame_w, back_t, ww, wh, frame_h)
+            mb_frame.add_box(0.0, frame_w, back_t, frame_w, wh - frame_w, frame_h)
+            mb_frame.add_box(ww - frame_w, frame_w, back_t, ww, wh - frame_w, frame_h)
+
+            mb_waves = MeshBuilder()
+            dx = in_w / segs_x
+            for r in range(n_ribs):
+                yc = frame_w + (r + 0.5) * pitch_y
+                y0, y1 = yc - rib_t * 0.5, yc + rib_t * 0.5
+                phase = r * 0.42
+                for s in range(segs_x):
+                    x0 = frame_w + s * dx
+                    x1 = x0 + dx
+                    xm = (s + 0.5) / segs_x
+                    wave_z = back_t + 1.8 + amp_mm * 0.5 * (1.0 + math.sin(2.0 * math.pi * freq * xm + phase))
+                    mb_waves.add_box(x0, y0, back_t, x1, y1, wave_z)
+            parts_out = [
+                ("WallArt_Frame", mb_frame, c_frame, (0.0, 0.0, 0.0)),
+                ("WallArt_Waves", mb_waves, c_art, (0.0, 0.0, 0.0)),
+            ]
+
+        for r in range(n_ribs):
+            yc = frame_w + (r + 0.5) * pitch_y
+            phase = r * 0.42
+            top_pts = []
+            bot_pts = []
+            for s in range(25):
+                u = s / 24.0
+                px = frame_w + u * in_w
+                w_off = (pitch_y * 0.28) * math.sin(2.0 * math.pi * freq * u + phase)
+                top_pts.append((px, yc + w_off + rib_t * 0.35))
+                bot_pts.append((px, yc + w_off - rib_t * 0.35))
+            rib_preview.append((top_pts + list(reversed(bot_pts)), []))
+
+        f_out = make_rounded_rect_ring(0.0, 0.0, ww, wh, 2.0)
+        f_in = list(reversed(make_rounded_rect_ring(frame_w, frame_w, ww - frame_w, wh - frame_w, 1.0)))
+        prev_out = [
+            _pack_preview_layer("Frame", c_frame, [(f_out, [f_in])]),
+            _pack_preview_layer("Waveforms", c_art, rib_preview),
+        ]
+        meta = {
+            "width_mm": round(ww, 1), "height_mm": round(wh, 1), "depth_mm": round(frame_h, 1),
+            "parts_count": len(parts_out) if build_3d else len(prev_out),
+            "triangles": sum(m.triangle_count() for _, m, _, _ in parts_out),
+        }
+        return parts_out, meta, prev_out
+
+
 class CustomizerConfigStore:
     _cache: Dict[str, Any] = {
         "clearance_mm": 0.20,
@@ -4096,7 +4689,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="header">
   <div class="brand">
     <span>✨ Orca Customizer Studio</span>
-    <span class="badge">v2.0.0 · WYSIWYG · Low Risk</span>
+    <span class="badge">v2.1.0 · WYSIWYG · Low Risk</span>
   </div>
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
     <span id="bed_badge" class="bed-badge">Bed: 256 × 256 mm</span>
@@ -4115,6 +4708,8 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <button class="tab" data-tab="qr_plaque" type="button" id="t_qr">📱 3D QR Plaque</button>
   <button class="tab" data-tab="cookie_cutter" type="button" id="t_cookie">🍪 Cookie Cutter</button>
   <button class="tab" data-tab="paper_embosser" type="button" id="t_paper">📜 Paper Embosser</button>
+  <button class="tab" data-tab="box" type="button" id="t_box">📦 Box &amp; Case</button>
+  <button class="tab" data-tab="wallart" type="button" id="t_wallart">🎨 Wall Art &amp; Grid</button>
 </div>
 
 <div class="grid">
@@ -4198,6 +4793,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <option value="monogram_stand">3. Stand-Up 3D Initial + Rotatable Name (0°–360°)</option>
           <option value="flexi_articulated">4. Articulated Flexi Print-in-Place Keychain</option>
           <option value="letter_beads">5. Paracord Letter Beads (Through-Hole)</option>
+          <option value="bubble_curved">6. Bubble / Curved 3D Name Keychain</option>
         </select>
         <div class="hint" id="kc_batch_hint">Tip: Use commas (e.g. Isabella, Emma, Lucas) for Batch Mode!</div>
       </div>
@@ -4463,7 +5059,47 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <!-- Multicolor Palette -->
-    <div class="f-row-3" style="margin-top:8px;">
+        <!-- STUDIO 8: PARAMETRIC BOX & CARD CASE (v2.1.0) -->
+    <div id="mod_box" class="hidden">
+      <div class="f-row-3">
+        <div><label for="box_w">Width (mm)</label><input id="box_w" type="number" value="74" min="28" max="200"/></div>
+        <div><label for="box_d">Depth (mm)</label><input id="box_d" type="number" value="102" min="24" max="160"/></div>
+        <div><label for="box_h">Height (mm)</label><input id="box_h" type="number" value="26" min="12" max="80"/></div>
+      </div>
+      <div class="f-row-3">
+        <div><label for="box_wall">Wall (mm)</label><input id="box_wall" type="number" value="2.2" min="1.6" max="3.6" step="0.2"/></div>
+        <div><label for="box_dx">Dividers X</label><input id="box_dx" type="number" value="1" min="1" max="4"/></div>
+        <div><label for="box_dy">Dividers Y</label><input id="box_dy" type="number" value="1" min="1" max="3"/></div>
+      </div>
+      <label class="chk"><input id="box_kc" type="checkbox"/> Add Keychain Loop (Mini Case Mode)</label>
+      <div class="hint">Prints box + support-free dovetail sliding lid side-by-side with multicolor .3MF lid text.</div>
+    </div>
+
+    <!-- STUDIO 9: PARAMETRIC WALL ART & CROSS-STITCH GRID (v2.1.0) -->
+    <div id="mod_wallart" class="hidden">
+      <div class="field">
+        <label for="wa_mode">Wall Art / Grid Style</label>
+        <select id="wa_mode">
+          <option value="waveforms">1. Sinusoidal Waveforms (3D Ribbed Wall Art)</option>
+          <option value="cross_stitch">2. Cross-Stitch / Embroidery Grid Frame</option>
+        </select>
+      </div>
+      <div class="f-row">
+        <div><label for="wa_w">Width (mm)</label><input id="wa_w" type="number" value="140" min="50" max="240"/></div>
+        <div><label for="wa_h">Height (mm)</label><input id="wa_h" type="number" value="110" min="50" max="240"/></div>
+      </div>
+      <div id="wa_wave_fields" class="f-row-3">
+        <div><label for="wa_ribs">Wave Ribs</label><input id="wa_ribs" type="number" value="14" min="6" max="26"/></div>
+        <div><label for="wa_freq">Wave Freq</label><input id="wa_freq" type="number" value="1.8" min="0.5" max="5.0" step="0.2"/></div>
+        <div><label for="wa_amp">Wave Depth</label><input id="wa_amp" type="number" value="7.0" min="2" max="14" step="0.5"/></div>
+      </div>
+      <div id="wa_grid_fields" class="field hidden">
+        <label for="wa_pitch">Cross-Stitch Hole Pitch (mm)</label>
+        <input id="wa_pitch" type="number" value="4.2" min="2.8" max="8.0" step="0.2"/>
+      </div>
+    </div>
+
+<div class="f-row-3" style="margin-top:8px;">
       <div><label for="col_base" id="lbl_cbase">Base / Body</label><input id="col_base" type="color" value="#1E293B"/></div>
       <div><label for="col_text" id="lbl_ctext">Text / QR</label><input id="col_text" type="color" value="#F472B6"/></div>
       <div><label for="col_acc" id="lbl_cacc">Outline / Accent</label><input id="col_acc" type="color" value="#FFFFFF"/></div>
@@ -4622,11 +5258,17 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function setTab(tab){
     activeTab = tab;
     document.querySelectorAll(".tab").forEach(function(b){ b.classList.toggle("active", b.dataset.tab === tab); });
-    ["keychain","sign","cake_topper","channel_letter","qr_plaque","cookie_cutter","paper_embosser"].forEach(function(m){
+    ["keychain","sign","cake_topper","channel_letter","qr_plaque","cookie_cutter","paper_embosser","box","wallart"].forEach(function(m){
       document.getElementById("mod_" + m).classList.toggle("hidden", m !== tab);
     });
-    document.getElementById("wrap_font").classList.toggle("hidden", tab === "qr_plaque");
-    document.getElementById("wrap_uploads").classList.toggle("hidden", tab === "qr_plaque");
+    const hideTextAndFont = (tab === "wallart");
+    const wrLine1 = document.getElementById("in_line1") ? document.getElementById("in_line1").closest(".f-row") : null;
+    if(wrLine1) wrLine1.classList.toggle("hidden", hideTextAndFont);
+    document.getElementById("wrap_font").classList.toggle("hidden", tab === "qr_plaque" || hideTextAndFont);
+    document.getElementById("wrap_uploads").classList.toggle("hidden", tab === "qr_plaque" || hideTextAndFont);
+    const wm = document.getElementById("wa_mode").value;
+    document.getElementById("wa_wave_fields").classList.toggle("hidden", wm !== "waveforms");
+    document.getElementById("wa_grid_fields").classList.toggle("hidden", wm !== "cross_stitch");
 
     if(tab === "keychain"){
       document.getElementById("in_line1").value = "Isabella";
@@ -4677,12 +5319,29 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("col_base").value = "#0F172A";
       document.getElementById("col_text").value = "#0284C7";
       document.getElementById("col_acc").value = "#F59E0B";
+    } else if(tab === "box"){
+      document.getElementById("in_line1").value = "CARDS";
+      document.getElementById("in_line2").value = "";
+      document.getElementById("in_font").value = "bold";
+      document.getElementById("col_base").value = "#1E293B";
+      document.getElementById("col_text").value = "#F8FAFC";
+      document.getElementById("col_acc").value = "#3B82F6";
+    } else if(tab === "wallart"){
+      document.getElementById("col_base").value = "#0F172A";
+      document.getElementById("col_text").value = "#38BDF8";
+      document.getElementById("col_acc").value = "#F59E0B";
     }
     document.getElementById("in_target_w").value = "0";
     updateKeychainSubUI();
     schedulePreview();
   }
 
+  document.getElementById("wa_mode").addEventListener("change", function(e){
+    const wm = e.target.value;
+    document.getElementById("wa_wave_fields").classList.toggle("hidden", wm !== "waveforms");
+    document.getElementById("wa_grid_fields").classList.toggle("hidden", wm !== "cross_stitch");
+    schedulePreview();
+  });
   document.getElementById("kc_style").addEventListener("change", function(e){
     const st = e.target.value;
     if(st === "monogram_keychain"){
@@ -5377,6 +6036,20 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       pe_paper: document.getElementById("pe_paper").value,
       pe_size_mm: parseFloat(document.getElementById("pe_size").value),
       pe_ring_border: document.getElementById("pe_ring").checked,
+      box_w_mm: parseFloat(document.getElementById("box_w").value) || 74,
+      box_d_mm: parseFloat(document.getElementById("box_d").value) || 102,
+      box_h_mm: parseFloat(document.getElementById("box_h").value) || 26,
+      box_wall_mm: parseFloat(document.getElementById("box_wall").value) || 2.2,
+      box_div_x: parseInt(document.getElementById("box_dx").value, 10) || 1,
+      box_div_y: parseInt(document.getElementById("box_dy").value, 10) || 1,
+      box_keychain: document.getElementById("box_kc").checked,
+      wa_mode: document.getElementById("wa_mode").value,
+      wa_w_mm: parseFloat(document.getElementById("wa_w").value) || 140,
+      wa_h_mm: parseFloat(document.getElementById("wa_h").value) || 110,
+      wa_ribs: parseInt(document.getElementById("wa_ribs").value, 10) || 14,
+      wa_freq: parseFloat(document.getElementById("wa_freq").value) || 1.8,
+      wa_amp_mm: parseFloat(document.getElementById("wa_amp").value) || 7.0,
+      wa_pitch_mm: parseFloat(document.getElementById("wa_pitch").value) || 4.2,
       target_width_mm: parseFloat(document.getElementById("in_target_w").value) || 0
     };
   }
@@ -5628,6 +6301,8 @@ class CustomizerStudioController:
         elif mod == "qr_plaque": res = CustomizerEngine.build_qr_plaque(data, build_3d=build_3d)
         elif mod == "cookie_cutter": res = CustomizerEngine.build_cookie_cutter(data, build_3d=build_3d)
         elif mod == "paper_embosser": res = CustomizerEngine.build_paper_embosser(data, build_3d=build_3d)
+        elif mod == "box": res = CustomizerEngine.build_parametric_box(data, build_3d=build_3d)
+        elif mod == "wallart": res = CustomizerEngine.build_wall_art(data, build_3d=build_3d)
         else: raise ValueError(f"Unknown module: {mod}")
         try:
             tw = float(data.get("target_width_mm", 0.0) or 0.0)

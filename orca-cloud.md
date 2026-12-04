@@ -1,12 +1,12 @@
-# ✨ Orca Customizer Studio v2.0.0
+# ✨ Orca Customizer Studio v2.1.0
 
 **100% Offline Parametric 3D Customizer Studio for OrcaSlicer 2.5+** — by **SevenLabs 3D** (`@sevenlabs3d`).
 
 Create production-ready multicolor **`.3MF`** and **`.STL`** models directly inside OrcaSlicer with real Python-driven **WYSIWYG vector preview**, a built-in **Multicolor PNG/JPG/SVG Image Importer**, permanent `.TTF` font & `.SVG` icon libraries, and strictly **Low Risk** offline execution (zero network calls, zero external binaries).
 
-![Orca Customizer Studio v2.0.0 — Cake Topper 2.0 with Multicolor Character Import](https://raw.githubusercontent.com/hdonin/orca-customizer-studio/main/img/caketopper.png)
+![Orca Customizer Studio v2.1.0 — Cake Topper 2.0 with Multicolor Character Import](https://raw.githubusercontent.com/hdonin/orca-customizer-studio/main/img/caketopper.png)
 
-## 🚀 What's New in v2.0.0
+## 🚀 What's New in v2.1.0
 
 - **🖼 True Multicolor Image Importer (PNG / JPG / WebP / SVG):** Upload characters, silhouettes, or brand logos directly in the UI. Extracts **2–6 real RGB color layers** (ready for Bambu AMS / Anycubic ACE Pro) with smart border flood-fill background & soft-shadow removal (**BG Cut 0–100%**), or **1-Color Logo** mode with Contrast, Invert & Detail controls. Works across **Cake Topper**, **Keychains**, **Signs & Stamps**, **Cookie Cutter**, and **Paper Embosser**.
 - **🎂 Cake Topper Studio 2.0 (5 Styles + Up to 6 Characters):** Classic 3-Layer Organic, **Circular Wreath / Hoop**, **Hexagonal Frame**, **Big Age Number + Name Banner**, and **Solid Backing Plaque** (Cloud, Heart, Shield, Circle). Upload up to **6 simultaneous characters/logos** with individual Position, Size, X/Y offset, Rotation, Colors & BG Cut — plus vertical raycast-locked stakes that never detach.
