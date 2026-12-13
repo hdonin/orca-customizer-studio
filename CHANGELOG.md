@@ -1,15 +1,18 @@
 # Changelog
 
-## [3.0.0] - 2026-12-09
+## [3.5.0] - 2026-12-13
 ### Added
-- **100% Native Unified Visual Drag-and-Drop 3D Studio (Canva + `manifold3d`):** Completely rebuilt into a single lightweight (`216.5 KB`), 100% offline drag-and-drop 3D studio powered by `manifold3d` CSG booleans and smooth Marching-Squares + Chaikin + Ramer-Douglas-Peucker vectorization — zero open edges, strictly Low-Risk.
-- **21 Grouped Starter Templates across 5 Categories:**
-  - *Keychains, Beads & Tags (6):* Keychain / Name Tag, Pet Tag (Dog Bone), Monogram Keychain, **Bubble / Puffy 3D Name Keychain**, Stand-Up 3D Initial / Name Display, and Paracord Letter Beads.
-  - *Cake Toppers (2):* Cake Topper (fused stakes) and Cake Wreath Topper.
-  - *Signs, QR, Home & Business (8):* Café / Wi-Fi QR + NFC Stand, **Café Napkin & Sugar Caddy** (new native 3D caddy builder), Desk Name Sign, Business Card Holder, Drink Coaster (+ optional 4-Coaster Stacker Holder), Bookmark (with U-slot page clip), Wall Art Sign, and Blank Canvas.
-  - *3D Lightboxes & Boxes (2):* LED Lightbox (Diffuser + Housing with rear USB cable notch) and Parametric Box + Custom Snap-Fit Lid.
-  - *Monochrome Geometry Kits (3):* Paper Embosser (Male + Female Dies), Cookie Cutter + Fondant Stamp Kit, and Rubber / TPU Stamp (Mirrored + Handle).
-- **True Continuous SDF Pillow-Dome Engine for Bubble / Puffy 3D:** Smooth marshmallow-style 3D pillow dome on base, text, icons, and multicolor uploaded images with automatic diagonal non-manifold pinch elimination (`0 open edges`) and stray-fragment sanitization.
-- **Smart Chroma-Aware Monochrome Relief (Auto Smart):** Automatically preserves dark and saturated colors while punching out near-white neutral cutouts and removing 1-px dust specks for Paper Embossers, Cookie Cutters, and Rubber Stamps.
-- **Native Multicolor `.3MF` Export (AMS / ACE Pro Ready):** Embeds `<m:colorgroup>` per-triangle colors, groups parts into a single `<components>` assembly (eliminating OrcaSlicer's multi-height import dialog), and writes `Metadata/model_settings.config` with per-part extruder slots (`1..N`) without overriding user printer/filament presets.
-- **Strictly Contextual Right-Side Inspector:** Displays only relevant base shapes, accessories, and options for the active template.
+- **Interactive Real 3D Viewport**: Shaded 3D orbit canvas (`Orbit`, `Top`, `Front`, `Bottom PEI`, scroll zoom, `Z = 0` build plate grid, and **Explode Z** layer inspector).
+- **Custom `.TTF` / `.OTF` Font Upload**: Live 2D preview via browser `FontFace` + native 3D vector extrusion via `fonttools`.
+- **Visual Batch Generator (`rectpack`)**: Live plate nesting preview (`Spacing`, `Bed W`, `Bed H`), independent per-item multicolor `.3MF` assemblies, 10 mm safe bed margins, and **Raised 3D Letters on Top** toggle.
+- **Draggable `+ Hole` & Custom `NFC / Mag`**: Through/blind holes with optional eyelet rim, custom NFC/magnet diameter/depth/sealed cavity, and real-time `< 1.8 mm` edge-proximity warning.
+- **Geometry Autonomy**: 1-click **Sticker Outline** (`auto_contour`) and stepped **Base Bevel (`0.0–1.5 mm`)**.
+- **Paracord Charm Beads & Full Accents**: Full accented Latin typography (`ÁÉÍÓÚÃÕÂÊÔÇÑÜ`) on Paracord Letter Beads + automatic Ø4.5 mm Charm Bead generation for images/icons.
+- **Portable Projects**: Multi-project named gallery in `localStorage` + `.JSON` Export/Import + prominent export toast notification.
+
+### Fixed
+- Fixed `contourpy` Y-flip polygon winding inversion (restoring CCW outer / CW hole winding for `manifold3d.CrossSection` across all text, icon, QR, and image layers).
+- Fixed `numpy.float32` JSON serialization in `preview_3d` mesh bounds.
+
+## [3.1.0] - 2026-12-13
+- Added `manifold3d` + `edt` + `shapely` + `contourpy` + `segno` + `fonttools`, 5 1-click recipes, `localStorage` Save/Load, live PLA estimator, and ultrawide UI.

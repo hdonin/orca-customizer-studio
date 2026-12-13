@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools"]
+# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools", "rectpack"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
 # description = "100% offline Canva-style drag-and-drop 3D Customizer powered by manifold3d, edt, shapely, contourpy, segno & fonttools: 1-click recipes, 21 templates, Puffy 3D, multicolor .3MF, V1-V40 QR codes, NFC/magnet pockets, keychains, cake toppers, signs & lightboxes."
 # author = "sevenlabs3d"
-# version = "3.1.0"
+# version = "3.5.0"
 # ///
 """
-Orca Customizer Studio — v3.1.0 (by sevenlabs3d)
+Orca Customizer Studio — v3.5.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -24,6 +24,7 @@ import math
 import re
 import struct
 import time
+import unicodedata
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -70,7 +71,12 @@ except ImportError:
     _TTFont = None  # type: ignore
     _RecordingPen = None  # type: ignore
 
-PLUGIN_VERSION = "3.1.0"
+try:
+    from rectpack import newPacker as _rp_new_packer  # type: ignore
+except ImportError:
+    _rp_new_packer = None  # type: ignore
+
+PLUGIN_VERSION = "3.5.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -87,6 +93,7 @@ class SmoothVectorizer:
     def _clean_with_shapely(poly: List[Pt2], simplify_mm: float) -> List[List[Pt2]]:
         if _shp_geom is None or len(poly) < 3:
             return [poly]
+        want_ccw = SmoothVectorizer._signed_area(poly) > 0.0
         try:
             g = _shp_geom.Polygon(poly)
             if not g.is_valid and _shp_make_valid is not None:
@@ -99,10 +106,14 @@ class SmoothVectorizer:
                 if getattr(sub, "geom_type", "") == "Polygon" and not sub.is_empty:
                     ext = [(float(x), float(y)) for x, y in list(sub.exterior.coords)[:-1]]
                     if len(ext) >= 3:
+                        if (SmoothVectorizer._signed_area(ext) > 0.0) != want_ccw:
+                            ext.reverse()
                         out_rings.append(ext)
                     for hole in sub.interiors:
                         hr = [(float(x), float(y)) for x, y in list(hole.coords)[:-1]]
                         if len(hr) >= 3:
+                            if (SmoothVectorizer._signed_area(hr) > 0.0) == want_ccw:
+                                hr.reverse()
                             out_rings.append(hr)
             return out_rings if out_rings else [poly]
         except Exception:
@@ -158,6 +169,7 @@ class SmoothVectorizer:
                         pts_mm = pts_mm[:-1]
                     if len(pts_mm) < 3:
                         continue
+                    pts_mm.reverse()  # Restore CCW outer / CW hole winding after Y-flip!
                     pts_mm = SmoothVectorizer._chaikin_closed(pts_mm, smooth_iters)
                     cleaned = SmoothVectorizer._clean_with_shapely(pts_mm, simplify_mm) if _shp_geom is not None else [
                         SmoothVectorizer._simplify_closed(pts_mm, simplify_mm) if simplify_mm > 0 else pts_mm
@@ -508,6 +520,54 @@ class MeshData:
         keys = (lo << 32) | hi
         _, counts = np.unique(keys, return_counts=True)
         return int(np.sum(counts != 2))
+
+    def bounds(self) -> Tuple[List[float], List[float]]:
+        if len(self.verts) == 0:
+            return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+        mn = self.verts.min(axis=0)
+        mx = self.verts.max(axis=0)
+        return [float(mn[0]), float(mn[1]), float(mn[2])], [float(mx[0]), float(mx[1]), float(mx[2])]
+
+    def to_preview_bundle(self, max_tris: int = 1000) -> Dict[str, Any]:
+        """Compact 3D mesh for interactive Canvas 3D preview (exact or solid voxel-decimated)."""
+        if len(self.verts) == 0 or len(self.tris) == 0:
+            return {"v": [], "f": [], "z_min": 0.0, "z_max": 0.0}
+        v_src = self.verts
+        t_src = self.tris
+        mn, mx = self.bounds()
+        if len(t_src) <= max_tris:
+            v_out, f_out = v_src, t_src
+        else:
+            sx, sy, sz = float(mx[0] - mn[0]), float(mx[1] - mn[1]), float(mx[2] - mn[2])
+            max_dim = max(sx, sy, sz, 1e-3)
+            v_out, f_out = v_src, t_src
+            for grid_res in (22, 16, 12):
+                step = max_dim / float(grid_res)
+                q = np.floor((v_src - mn) / step).astype(np.int64)
+                keys = q[:, 0] * 1000000 + q[:, 1] * 1000 + q[:, 2]
+                uniq_keys, inv = np.unique(keys, return_inverse=True)
+                n_u = len(uniq_keys)
+                ft = inv[t_src]
+                valid = (ft[:, 0] != ft[:, 1]) & (ft[:, 1] != ft[:, 2]) & (ft[:, 2] != ft[:, 0])
+                ft = ft[valid]
+                if len(ft) == 0:
+                    continue
+                ft_sorted = np.sort(ft, axis=1)
+                _, uniq_idx = np.unique(ft_sorted, axis=0, return_index=True)
+                ft = ft[uniq_idx]
+                if len(ft) <= max_tris * 1.4 or grid_res == 12:
+                    counts = np.bincount(inv, minlength=n_u).astype(np.float64)
+                    v_avg = np.zeros((n_u, 3), dtype=np.float64)
+                    for ci in range(3):
+                        v_avg[:, ci] = np.bincount(inv, weights=v_src[:, ci], minlength=n_u) / np.maximum(1.0, counts)
+                    v_out, f_out = v_avg, ft
+                    break
+        return {
+            "v": [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in v_out],
+            "f": [[int(t[0]), int(t[1]), int(t[2])] for t in f_out],
+            "z_min": round(float(mn[2]), 2),
+            "z_max": round(float(mx[2]), 2),
+        }
 
     @staticmethod
     def from_manifold(mf: Any) -> "MeshData":
@@ -930,7 +990,10 @@ def fallback_text_mask(text: str) -> Any:
         line_w = len(ln) * 6 - 1
         c_start = (w - line_w) // 2
         for gi, ch in enumerate(ln):
-            g = FALLBACK_FONT_5X7.get(ch, FALLBACK_FONT_5X7[" "])
+            g = FALLBACK_FONT_5X7.get(ch)
+            if g is None:
+                base_ch = "".join(c for c in unicodedata.normalize("NFD", ch) if unicodedata.category(c) != "Mn")
+                g = FALLBACK_FONT_5X7.get(base_ch[:1].upper(), FALLBACK_FONT_5X7[" "])
             c0 = c_start + gi * 6
             for r in range(7):
                 for c in range(5):
@@ -985,11 +1048,101 @@ def _edt_1d_sq(f: Any) -> Any:
 
 
 class FontVectorHelper:
-    """In-memory fontTools glyph outline extractor (zero filesystem scans, strictly Low-Risk)."""
+    """In-memory fontTools glyph & full-string outline extractor (zero filesystem scans, strictly Low-Risk)."""
 
     @staticmethod
     def available() -> bool:
         return _TTFont is not None and _RecordingPen is not None
+
+    @staticmethod
+    def _flatten_pen(pen_val: Any, scale: float, ox: float, oy: float) -> List[List[Pt2]]:
+        polys: List[List[Pt2]] = []
+        cur: List[Pt2] = []
+        last: Pt2 = (0.0, 0.0)
+        for op, pts in pen_val:
+            if op == "moveTo" and pts:
+                if len(cur) >= 3:
+                    polys.append(cur)
+                last = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
+                cur = [last]
+            elif op == "lineTo" and pts:
+                last = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
+                cur.append(last)
+            elif op == "qCurveTo" and pts:
+                p0 = last
+                for idx_q in range(len(pts)):
+                    if idx_q < len(pts) - 1:
+                        p1 = (pts[idx_q][0] * scale + ox, pts[idx_q][1] * scale + oy)
+                        if idx_q == len(pts) - 2:
+                            p2 = (pts[idx_q + 1][0] * scale + ox, pts[idx_q + 1][1] * scale + oy)
+                        else:
+                            nxp = pts[idx_q + 1]
+                            p2 = (0.5 * (p1[0] + nxp[0] * scale + ox), 0.5 * (p1[1] + nxp[1] * scale + oy))
+                        for t in (0.33, 0.67, 1.0):
+                            mt = 1.0 - t
+                            cur.append((mt*mt*p0[0] + 2*mt*t*p1[0] + t*t*p2[0], mt*mt*p0[1] + 2*mt*t*p1[1] + t*t*p2[1]))
+                        p0 = p2
+                last = p0
+            elif op == "curveTo" and len(pts) >= 3:
+                p0 = last
+                p1 = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
+                p2 = (pts[1][0] * scale + ox, pts[1][1] * scale + oy)
+                p3 = (pts[2][0] * scale + ox, pts[2][1] * scale + oy)
+                for t in (0.25, 0.5, 0.75, 1.0):
+                    mt = 1.0 - t
+                    cur.append((
+                        mt**3*p0[0] + 3*mt*mt*t*p1[0] + 3*mt*t*t*p2[0] + t**3*p3[0],
+                        mt**3*p0[1] + 3*mt*mt*t*p1[1] + 3*mt*t*t*p2[1] + t**3*p3[1],
+                    ))
+                last = p3
+            elif op in ("closePath", "endPath"):
+                if len(cur) >= 3:
+                    polys.append(cur)
+                cur = []
+        if len(cur) >= 3:
+            polys.append(cur)
+        return polys
+
+    @classmethod
+    def extract_text_polygons(cls, font_bytes: bytes, text: str, target_w: float, target_h: float) -> List[List[Pt2]]:
+        if not cls.available() or not font_bytes or not str(text).strip():
+            return []
+        try:
+            tt = _TTFont(io.BytesIO(font_bytes))
+            cmap = tt.getBestCmap() or {}
+            gset = tt.getGlyphSet()
+            hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
+            upm = float(tt["head"].unitsPerEm or 1000.0)
+            lines = str(text).splitlines() or [str(text)]
+            raw_polys: List[List[Pt2]] = []
+            line_h = upm * 1.18
+            for li, line in enumerate(lines):
+                if not line:
+                    continue
+                adv_sum = 0.0
+                line_polys: List[List[Pt2]] = []
+                for ch in line:
+                    gname = cmap.get(ord(ch))
+                    adv = float(hmtx.get(gname, (upm * 0.5, 0))[0]) if gname else upm * 0.45
+                    if gname and gname in gset:
+                        pen = _RecordingPen()
+                        gset[gname].draw(pen)
+                        line_polys.extend(cls._flatten_pen(pen.value, 1.0, adv_sum, -li * line_h))
+                    adv_sum += adv
+                cx_off = -0.5 * adv_sum
+                for pl in line_polys:
+                    raw_polys.append([(px + cx_off, py) for px, py in pl])
+            if not raw_polys:
+                return []
+            all_x = [p[0] for pl in raw_polys for p in pl]
+            all_y = [p[1] for pl in raw_polys for p in pl]
+            rw = max(1e-3, max(all_x) - min(all_x))
+            rh = max(1e-3, max(all_y) - min(all_y))
+            cx0, cy0 = 0.5 * (min(all_x) + max(all_x)), 0.5 * (min(all_y) + max(all_y))
+            sc = min(target_w / rw, target_h / rh)
+            return [[((px - cx0) * sc, (py - cy0) * sc) for px, py in pl] for pl in raw_polys]
+        except Exception:
+            return []
 
     @staticmethod
     def extract_glyph_polygons(font_bytes: bytes, char: str, size_mm: float = 12.0) -> List[List[Pt2]]:
@@ -1220,7 +1373,7 @@ class CustomizerV3Engine:
         return None
 
     @staticmethod
-    def _build_layer_cs(layer: Dict[str, Any], image_cache: Dict[str, Any], mono_relief: bool = False) -> Tuple[List[Tuple[Any, str]], Optional[Any]]:
+    def _build_layer_cs(layer: Dict[str, Any], image_cache: Dict[str, Any], mono_relief: bool = False, font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Tuple[Any, str]], Optional[Any]]:
         """Return (list of (CrossSection, hex_color), optional_fallback_mask_info) centered at (0, 0)."""
         ltype = str(layer.get("type", "text"))
         lw = max(2.0, float(layer.get("w", 30.0)))
@@ -1271,6 +1424,13 @@ class CustomizerV3Engine:
             return out_cs, ("mask", mask, px, col)
 
         if ltype == "text":
+            fid = str(layer.get("font_id", "") or "")
+            fbytes = font_cache.get(fid) if (font_cache and fid) else None
+            if fbytes and m3d is not None and FontVectorHelper.available():
+                fpolys = FontVectorHelper.extract_text_polygons(fbytes, str(layer.get("text", "ORCA")), lw, lh)
+                if fpolys:
+                    out_cs.append((m3d.CrossSection(fpolys), col))
+                    return out_cs, ("poly", fpolys[0], col)
             mask = None
             if layer.get("mask_b64"):
                 mask = CustomizerV3Engine._decode_mask_b64(layer["mask_b64"], int(layer.get("mask_w", 0)), int(layer.get("mask_h", 0)))
@@ -1389,7 +1549,7 @@ class CustomizerV3Engine:
         return acc
 
     @classmethod
-    def build_scene(cls, scene: Dict[str, Any], image_cache: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    def build_scene(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Compile complete Canva-style 2D/3D scene into watertight multicolor parts (0 open edges!) across all 10 native product builders."""
         base = scene.get("base", {}) or {}
         layers = scene.get("layers", []) or []
@@ -1426,10 +1586,10 @@ class CustomizerV3Engine:
             art_items: List[Tuple[Dict[str, Any], Any, str]] = []
             art_cs_all: List[Any] = []
             for lyr in layers:
-                if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc"):
+                if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc", "hole"):
                     continue
                 lx, ly, rot = float(lyr.get("x", 0.0)), float(lyr.get("y", 0.0)), float(lyr.get("rot", 0.0))
-                cs_list, _ = cls._build_layer_cs(lyr, image_cache, mono_relief=(builder in ("paper_embosser", "cookie_cutter", "rubber_stamp")))
+                cs_list, _ = cls._build_layer_cs(lyr, image_cache, mono_relief=(builder in ("paper_embosser", "cookie_cutter", "rubber_stamp")), font_cache=font_cache)
                 for cs_item, hx in cs_list:
                     if cs_item is None or cs_item.is_empty():
                         continue
@@ -1476,10 +1636,12 @@ class CustomizerV3Engine:
             if builder == "paracord_beads":
                 txt = "ORCA"
                 txt_col = "#38BDF8"
+                txt_lyr: Dict[str, Any] = {}
                 for lyr in layers:
                     if not lyr.get("hidden") and lyr.get("type") == "text" and str(lyr.get("text", "")).strip():
                         txt = str(lyr.get("text")).strip()[:10]
                         txt_col = str(lyr.get("color", "#38BDF8")).upper()
+                        txt_lyr = lyr
                         break
                 chars = [c for c in txt if not c.isspace()] or ["A"]
                 bead_w, bead_h, bead_t = 14.0, 14.0, 10.0
@@ -1491,21 +1653,55 @@ class CustomizerV3Engine:
                 letter_mfs = []
                 hole_cyl = m3d.Manifold.cylinder(bead_w + 4.0, 2.25, 2.25, 28).rotate((0.0, 90.0, 0.0)).translate((-(bead_w + 4.0) * 0.5, 0.0, bead_t * 0.5))
                 start_x = -0.5 * (len(chars) - 1) * (bead_w + gap)
+                char_masks = txt_lyr.get("char_masks") or {}
+                fid_b = str(txt_lyr.get("font_id", "") or "")
+                fbytes_b = font_cache.get(fid_b) if (font_cache and fid_b) else None
                 for idx, ch in enumerate(chars):
                     ox_b = start_x + idx * (bead_w + gap)
                     mf_b = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(bead_w, bead_h, 2.6, 8)]).extrude(bead_t)
                     mf_b = (mf_b - hole_cyl).translate((ox_b, 0.0, 0.0))
                     bead_mfs.append(mf_b)
-                    cm = fallback_text_mask(ch)
-                    mh_c, mw_c = cm.shape
-                    px_c = min((bead_w * 0.62) / float(mw_c), (bead_h * 0.62) / float(mh_c))
-                    polys_c = SmoothVectorizer.extract_polygons(cm, px_c, smooth_iters=1, simplify_mm=0.05)
-                    polys_c = SmoothVectorizer.transform_polys(polys_c, ox_b - mw_c * px_c * 0.5, -mh_c * px_c * 0.5, 0.0)
+                    polys_c = []
+                    if fbytes_b and FontVectorHelper.available():
+                        fp = FontVectorHelper.extract_text_polygons(fbytes_b, ch, bead_w * 0.66, bead_h * 0.66)
+                        if fp:
+                            polys_c = SmoothVectorizer.transform_polys(fp, ox_b, 0.0, 0.0)
+                    if not polys_c:
+                        cm = None
+                        cm_info = char_masks.get(ch)
+                        if isinstance(cm_info, dict) and cm_info.get("b64"):
+                            cm = cls._decode_mask_b64(cm_info["b64"], int(cm_info.get("w", 0)), int(cm_info.get("h", 0)))
+                        if cm is None or not np.any(cm):
+                            cm = fallback_text_mask(ch)
+                        mh_c, mw_c = cm.shape
+                        px_c = min((bead_w * 0.72) / float(mw_c), (bead_h * 0.72) / float(mh_c))
+                        polys_c = SmoothVectorizer.extract_polygons(cm, px_c, smooth_iters=2, simplify_mm=0.05)
+                        polys_c = SmoothVectorizer.transform_polys(polys_c, ox_b - mw_c * px_c * 0.5, -mh_c * px_c * 0.5, 0.0)
                     if polys_c:
                         letter_mfs.append(m3d.CrossSection(polys_c).extrude(1.2).translate((0.0, 0.0, bead_t)))
+                # Also support extra Image / Icon / Shape / QR layers as matching Paracord Charm Beads!
+                charm_art_by_col: Dict[str, List[Any]] = collections.defaultdict(list)
+                for lyr, cs_t, hx_u in art_items:
+                    if lyr is txt_lyr or lyr.get("type") == "text":
+                        continue
+                    cb = cs_t.bounds()
+                    cw_c = max(14.0, float(cb[2] - cb[0]) + 4.0)
+                    ch_c = max(14.0, float(cb[3] - cb[1]) + 4.0)
+                    cx_c = 0.5 * (float(cb[0]) + float(cb[2]))
+                    cy_c = 0.5 * (float(cb[1]) + float(cb[3]))
+                    mf_cb = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(cw_c, ch_c, min(cw_c, ch_c) * 0.22, 8)]).extrude(bead_t)
+                    hole_c = m3d.Manifold.cylinder(cw_c + 4.0, 2.25, 2.25, 28).rotate((0.0, 90.0, 0.0)).translate((-(cw_c + 4.0) * 0.5, 0.0, bead_t * 0.5))
+                    mf_cb = (mf_cb - hole_c).translate((cx_c, cy_c, 0.0))
+                    bead_mfs.append(mf_cb)
+                    zh_c = max(0.6, min(2.4, float(lyr.get("z_h", 1.2))))
+                    charm_art_by_col[hx_u].append(cs_t.extrude(zh_c).translate((0.0, 0.0, bead_t)))
+
                 parts_out.append({"name": "Paracord_Beads", "mesh": MeshData.from_manifold(cls._union_mf(bead_mfs)), "hex": b_col, "color_idx": 0})
                 if letter_mfs:
                     parts_out.append({"name": "Bead_Letters", "mesh": MeshData.from_manifold(cls._union_mf(letter_mfs)), "hex": txt_col, "color_idx": cidx_t})
+                for hx_u, mlist in charm_art_by_col.items():
+                    cidx_c = pal_out.index(hx_u) if hx_u in pal_out else (pal_out.append(hx_u) or len(pal_out) - 1)
+                    parts_out.append({"name": f"Charm_{hx_u.lstrip('#')}", "mesh": MeshData.from_manifold(cls._union_mf(mlist)), "hex": hx_u, "color_idx": cidx_c})
                 return parts_out, pal_out
 
             # -----------------------------------------------------------------
@@ -1787,8 +1983,20 @@ class CustomizerV3Engine:
             # STANDARD & ENHANCED BUILDERS: plaque | bubble_puffy | standup_3d | flexi_pip | rubber_stamp
             # -----------------------------------------------------------------
             eff_bt = max(bt, 12.0) if builder == "standup_3d" else (3.2 if builder == "rubber_stamp" else bt)
+            bevel_mm = max(0.0, min(1.5, float(base.get("bevel_mm", 0.0))))
 
             mf_base = cs_base.extrude(eff_bt)
+            if bevel_mm > 0.05 and builder in ("plaque", "standup_3d", "flexi_pip") and eff_bt >= 1.8:
+                b_d = min(bevel_mm, eff_bt * 0.35)
+                cs_b1 = SmoothVectorizer.cs_offset(cs_base, -b_d * 0.5)
+                cs_b2 = SmoothVectorizer.cs_offset(cs_base, -b_d)
+                if cs_b1 is not None and not cs_b1.is_empty() and cs_b2 is not None and not cs_b2.is_empty():
+                    core_h = max(0.4, eff_bt - b_d)
+                    mf_base = (
+                        cs_base.extrude(core_h)
+                        + cs_b1.extrude(b_d * 0.55).translate((0.0, 0.0, core_h - 0.05))
+                        + cs_b2.extrude(b_d * 0.50).translate((0.0, 0.0, eff_bt - b_d * 0.50))
+                    )
 
             # Stand-Up 3D flat integrated base foot
             if builder == "standup_3d":
@@ -1883,13 +2091,33 @@ class CustomizerV3Engine:
                     mf_base = (mf_base + cs_lp.extrude(eff_bt)) - cs_hl.extrude(eff_bt + 2.0).translate((0.0, 0.0, -1.0))
                     continue
 
+                if ltype == "hole":
+                    diam_h = max(1.5, min(40.0, float(lyr.get("diam", 5.0))))
+                    rim_od = max(0.0, min(50.0, float(lyr.get("rim_od", 0.0))))
+                    through_h = bool(lyr.get("through", True))
+                    dep_h = eff_bt + 2.0 if through_h else max(0.6, min(eff_bt - 0.4, float(lyr.get("depth", 2.0))))
+                    px_h = -lx if is_mirror else lx
+                    if rim_od > diam_h + 1.2:
+                        cs_rim = m3d.CrossSection([SmoothVectorizer.circle_poly(px_h, ly, rim_od * 0.5, rim_od * 0.5, 36)])
+                        mf_base = mf_base + cs_rim.extrude(eff_bt)
+                    cs_hl = m3d.CrossSection([SmoothVectorizer.circle_poly(px_h, ly, diam_h * 0.5, diam_h * 0.5, 32)])
+                    if through_h:
+                        mf_base = mf_base - cs_hl.extrude(eff_bt + 2.0).translate((0.0, 0.0, -1.0))
+                    else:
+                        z_hs = (eff_bt - dep_h) if is_fd else -0.2
+                        mf_base = mf_base - cs_hl.extrude(dep_h + 0.2).translate((0.0, 0.0, z_hs))
+                    continue
+
                 if ltype == "nfc":
                     preset = cls.NFC_PRESETS.get(str(lyr.get("preset", "nfc_25_recess")), cls.NFC_PRESETS["nfc_25_recess"])
-                    r_p = preset["diam"] * 0.5
-                    dep = min(eff_bt - 0.6, preset["depth"])
+                    diam_n = max(4.0, min(50.0, float(lyr.get("custom_diam", preset["diam"]))))
+                    r_p = diam_n * 0.5
+                    dep_raw = float(lyr.get("custom_depth", preset["depth"]))
+                    dep = max(0.4, min(eff_bt - 0.6, dep_raw))
+                    is_emb = bool(lyr.get("embedded", preset["embedded"]))
                     px_n = -lx if is_mirror else lx
                     cs_p = m3d.CrossSection([SmoothVectorizer.circle_poly(px_n, ly, r_p, r_p, 40)])
-                    if preset["embedded"]:
+                    if is_emb:
                         z_start = max(0.8, (eff_bt - dep) * 0.5)
                         mf_base = mf_base - cs_p.extrude(dep).translate((0.0, 0.0, z_start))
                     else:
@@ -2003,7 +2231,7 @@ class CustomizerV3Engine:
             shifted = [(p[0] + bw + 14.0, p[1]) for p in base_poly]
             parts.append({"name": f"Companion_{builder}", "mesh": MeshData.extrude_poly_fan(shifted, 0.0, 2.8), "hex": b_col, "color_idx": 0})
         for lyr in layers:
-            if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc"):
+            if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc", "hole"):
                 continue
             _, fb = cls._build_layer_cs(lyr, image_cache, mono_relief=(builder in ("paper_embosser", "cookie_cutter", "rubber_stamp")))
             if fb is None:
@@ -2034,6 +2262,243 @@ class CustomizerV3Engine:
                     md = MeshData.extrude_mask(cm, eff_bt, eff_bt + zh, px, ox=lx - mw * px * 0.5, oy=ly - mh * px * 0.5)
                     parts.append({"name": f"Img_{ci}", "mesh": md, "hex": hxu, "color_idx": cidx})
         return parts, pal
+
+    @classmethod
+    def build_batch_3mf(
+        cls,
+        scene: Dict[str, Any],
+        rows: Sequence[Any],
+        image_cache: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+        bed_w: float = 250.0,
+        bed_h: float = 210.0,
+        spacing: float = 8.0,
+        force_raised: bool = True,
+    ) -> Tuple[bytes, int, int, int]:
+        clean_rows: List[Dict[str, Any]] = []
+        for r in (rows or []):
+            if isinstance(r, dict):
+                nm = str(r.get("name", "")).strip()
+                qr = str(r.get("qr", "")).strip()
+                if nm or qr:
+                    clean_rows.append({"name": nm, "qr": qr, "mask_b64": r.get("mask_b64"), "mask_w": r.get("mask_w"), "mask_h": r.get("mask_h"), "char_masks": r.get("char_masks")})
+            elif isinstance(r, (list, tuple)) and len(r) >= 2:
+                nm, qr = str(r[0]).strip(), str(r[1]).strip()
+                if nm or qr:
+                    clean_rows.append({"name": nm, "qr": qr})
+            else:
+                s = str(r).strip()
+                if s:
+                    a, b = (s.split("|", 1) if "|" in s else (s, ""))
+                    clean_rows.append({"name": a.strip(), "qr": b.strip()})
+            if len(clean_rows) >= 30:
+                break
+        if not clean_rows:
+            clean_rows = [{"name": "ORCA", "qr": ""}]
+
+        built_items: List[Tuple[str, List[Dict[str, Any]], Tuple[float, float, float, float]]] = []
+        for idx, row_d in enumerate(clean_rows):
+            nm, qrt = row_d["name"], row_d["qr"]
+            sc_i = json.loads(json.dumps(scene))
+            if force_raised:
+                b_i = sc_i.get("base", {}) or {}
+                if str(b_i.get("print_mode", "raised")).lower() == "face_down":
+                    b_i["print_mode"] = "raised"
+                    sc_i["base"] = b_i
+                    for lyr in sc_i.get("layers", []):
+                        if str(lyr.get("mode", "")) == "flush":
+                            lyr["mode"] = "raise"
+            replaced_txt = False
+            replaced_qr = False
+            for lyr in sc_i.get("layers", []):
+                if lyr.get("hidden"):
+                    continue
+                if lyr.get("type") == "text" and not replaced_txt and nm:
+                    lyr["text"] = nm
+                    if row_d.get("mask_b64") and row_d.get("mask_w") and row_d.get("mask_h") and not lyr.get("font_id"):
+                        lyr["mask_b64"] = row_d["mask_b64"]
+                        lyr["mask_w"] = int(row_d["mask_w"])
+                        lyr["mask_h"] = int(row_d["mask_h"])
+                    else:
+                        lyr.pop("mask_b64", None)
+                        lyr.pop("mask_w", None)
+                        lyr.pop("mask_h", None)
+                    if row_d.get("char_masks"):
+                        lyr["char_masks"] = row_d["char_masks"]
+                    replaced_txt = True
+                elif lyr.get("type") == "qr" and not replaced_qr and qrt:
+                    lyr["qr_text"] = qrt
+                    replaced_qr = True
+            iparts, _ = cls.build_scene(sc_i, image_cache, font_cache=font_cache)
+            xs_all, ys_all = [], []
+            for p in iparts:
+                if len(p["mesh"].verts) > 0:
+                    xs_all.extend([float(p["mesh"].verts[:, 0].min()), float(p["mesh"].verts[:, 0].max())])
+                    ys_all.extend([float(p["mesh"].verts[:, 1].min()), float(p["mesh"].verts[:, 1].max())])
+            bnds = (min(xs_all), min(ys_all), max(xs_all), max(ys_all)) if xs_all else (-40.0, -20.0, 40.0, 20.0)
+            label = nm or f"Item_{idx + 1}"
+            built_items.append((label, iparts, bnds))
+
+        # Safe usable bed with 10 mm margin on all sides so pieces never touch/cross bed edges
+        margin = 10.0
+        use_w = max(60.0, bed_w - 2.0 * margin)
+        use_h = max(60.0, bed_h - 2.0 * margin)
+        offsets: Dict[int, Tuple[float, float]] = {}
+        if _rp_new_packer is not None:
+            packer = _rp_new_packer(rotation=False)
+            for idx, (_, _, (x0, y0, x1, y1)) in enumerate(built_items):
+                packer.add_rect(max(4.0, (x1 - x0) + spacing), max(4.0, (y1 - y0) + spacing), rid=idx)
+            n_bins = max(4, len(built_items))
+            for _ in range(n_bins):
+                packer.add_bin(use_w, use_h)
+            packer.pack()
+            for b_idx, abin in enumerate(packer):
+                bin_ox = b_idx * (bed_w + 20.0)
+                for rect in abin:
+                    idx = int(rect.rid)
+                    x0, y0, _, _ = built_items[idx][2]
+                    offsets[idx] = (bin_ox + margin + rect.x - x0 + spacing * 0.5, margin + rect.y - y0 + spacing * 0.5)
+
+        if len(offsets) < len(built_items):
+            cur_x, cur_y, row_h, plate_idx = 0.0, 0.0, 0.0, 0
+            for idx, (_, _, (x0, y0, x1, y1)) in enumerate(built_items):
+                if idx in offsets:
+                    continue
+                iw, ih = max(4.0, x1 - x0) + spacing, max(4.0, y1 - y0) + spacing
+                if cur_x + iw > use_w and cur_x > 0.0:
+                    cur_x = 0.0
+                    cur_y += row_h
+                    row_h = 0.0
+                if cur_y + ih > use_h and cur_y > 0.0:
+                    plate_idx += 1
+                    cur_x, cur_y, row_h = 0.0, 0.0, 0.0
+                bin_ox = plate_idx * (bed_w + 20.0)
+                offsets[idx] = (bin_ox + margin + cur_x - x0, margin + cur_y - y0)
+                cur_x += iw
+                row_h = max(row_h, ih)
+
+        groups: List[Tuple[str, List[Dict[str, Any]], float, float]] = []
+        all_pal: List[str] = []
+        tot_parts = 0
+        tot_tris = 0
+        tot_oe = 0
+        for idx, (label, iparts, (x0, y0, x1, y1)) in enumerate(built_items):
+            dx, dy = offsets.get(idx, (margin - x0, margin - y0))
+            cx_i = 0.5 * (x0 + x1)
+            cy_i = 0.5 * (y0 + y1)
+            g_parts: List[Dict[str, Any]] = []
+            for p in iparts:
+                if len(p["mesh"].tris) == 0:
+                    continue
+                hx = str(p.get("hex", "#FFFFFF")).upper()
+                cidx = all_pal.index(hx) if hx in all_pal else (all_pal.append(hx) or len(all_pal) - 1)
+                nv = p["mesh"].verts.copy()
+                nv[:, 0] -= cx_i
+                nv[:, 1] -= cy_i
+                md = MeshData(nv, p["mesh"].tris)
+                tot_parts += 1
+                tot_tris += len(md.tris)
+                tot_oe += md.count_open_edges()
+                g_parts.append({"name": p["name"], "mesh": md, "hex": hx, "color_idx": cidx})
+            if g_parts:
+                groups.append((f"{idx + 1}_{label}", g_parts, dx + cx_i, dy + cy_i))
+
+        raw = cls.export_batch_3mf_bytes(groups, all_pal, title=str(scene.get("title", "batch_v35")))
+        return raw, tot_parts, tot_tris, tot_oe
+
+    @staticmethod
+    def export_batch_3mf_bytes(
+        groups: Sequence[Tuple[str, List[Dict[str, Any]], float, float]],
+        palette_hex: Sequence[str],
+        title: str = "batch_v35",
+    ) -> bytes:
+        """Export each batch item as its OWN independent multicolor assembly on the build plate."""
+        clean_title = re.sub(r"[<>&\"']", "", str(title or "batch_v35"))[:64] or "batch_v35"
+        clean_pal: List[str] = []
+        for hx in (palette_hex or ["#FFFFFF"]):
+            h = re.sub(r"[^0-9A-Fa-f]", "", str(hx or "FFFFFF"))[:6].upper().ljust(6, "0")
+            clean_pal.append(f"#{h}")
+        if not clean_pal:
+            clean_pal = ["#FFFFFF"]
+
+        xml = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<model unit="millimeter" xml:lang="en-US" requiredextensions="m" '
+            'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">',
+            f'  <metadata name="Title">{clean_title}</metadata>',
+            f'  <metadata name="Application">{PLUGIN_NAME} v{PLUGIN_VERSION} by {PLUGIN_AUTHOR}</metadata>',
+            '  <resources>',
+            '    <m:colorgroup id="1">',
+        ]
+        for h in clean_pal:
+            xml.append(f'      <m:color color="{h}FF"/>')
+        xml.append('    </m:colorgroup>')
+
+        next_oid = 2
+        asm_entries: List[Tuple[int, str, float, float, List[Tuple[int, str, int]]]] = []
+        for g_name, g_parts, tx, ty in groups:
+            g_clean = re.sub(r"[<>&\"']", "", str(g_name))[:48] or "Item"
+            part_metas: List[Tuple[int, str, int]] = []
+            for p in g_parts:
+                oid = next_oid
+                next_oid += 1
+                cidx = max(0, min(len(clean_pal) - 1, int(p.get("color_idx", 0))))
+                nm = re.sub(r"[<>&\"']", "", str(p.get("name", f"Part_{oid}")))[:64] or f"Part_{oid}"
+                part_metas.append((oid, nm, cidx + 1))
+                verts = p["mesh"].verts
+                tris = p["mesh"].tris
+                xml.append(f'    <object id="{oid}" name="{nm}" type="model" pid="1" pindex="{cidx}"><mesh><vertices>')
+                for x, y, z in verts.tolist():
+                    xml.append(f'      <vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}"/>')
+                xml.append('    </vertices><triangles>')
+                for a, b, c in tris.tolist():
+                    xml.append(f'      <triangle v1="{a}" v2="{b}" v3="{c}" pid="1" p1="{cidx}"/>')
+                xml.append('    </triangles></mesh></object>')
+            if part_metas:
+                asm_id = next_oid
+                next_oid += 1
+                xml.append(f'    <object id="{asm_id}" name="{g_clean}" type="model"><components>')
+                for oid, _, _ in part_metas:
+                    xml.append(f'      <component objectid="{oid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>')
+                xml.append('    </components></object>')
+                asm_entries.append((asm_id, g_clean, float(tx), float(ty), part_metas))
+
+        xml.append('  </resources><build>')
+        for asm_id, _, tx, ty, _ in asm_entries:
+            xml.append(f'    <item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 {tx:.4f} {ty:.4f} 0"/>')
+        xml.append('  </build></model>')
+
+        settings_lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<config>']
+        for asm_id, g_clean, _, _, part_metas in asm_entries:
+            settings_lines.append(f'  <object id="{asm_id}">')
+            settings_lines.append(f'    <metadata key="name" value="{g_clean}"/>')
+            settings_lines.append('    <metadata key="extruder" value="1"/>')
+            for oid, nm, ext_id in part_metas:
+                settings_lines.append(f'    <part id="{oid}" subtype="normal_part">')
+                settings_lines.append(f'      <metadata key="name" value="{nm}"/>')
+                settings_lines.append(f'      <metadata key="extruder" value="{ext_id}"/>')
+                settings_lines.append('    </part>')
+            settings_lines.append('  </object>')
+        settings_lines.append('</config>')
+
+        ct = ('<?xml version="1.0" encoding="UTF-8"?>'
+              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+              '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+              '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+              '<Default Extension="config" ContentType="text/xml"/>'
+              '</Types>')
+        rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+                '</Relationships>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", ct)
+            zf.writestr("_rels/.rels", rels)
+            zf.writestr("3D/3dmodel.model", "\n".join(xml))
+            zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
+        return buf.getvalue()
 
     @staticmethod
     def export_3mf_bytes(parts: Sequence[Dict[str, Any]], palette_hex: Sequence[str], title: str = "customizer_v3") -> bytes:
@@ -2153,6 +2618,7 @@ class CustomizerV3Engine:
 class CustomizerV3Controller:
     _dock_handle: Any = None
     _image_cache: Dict[str, Any] = {}
+    _font_cache: Dict[str, bytes] = {}
 
     @classmethod
     def render_html(cls) -> str:
@@ -2190,7 +2656,7 @@ class CustomizerV3Controller:
             cls._dock_handle = None
 
         cls._dock_handle = ui.create_dock_panel(
-            html=cls.render_html(), title=f"🎨 {PLUGIN_NAME} v3",
+            html=cls.render_html(), title=f"🎨 {PLUGIN_NAME} v{PLUGIN_VERSION}",
             width=1020, height=700, on_message=_on_msg, on_close=_on_close, dock="right",
         )
         return cls._dock_handle
@@ -2252,11 +2718,80 @@ class CustomizerV3Controller:
                 post_fn(resp)
                 return resp
 
+            if act == "upload_font":
+                fid = str(data.get("font_id", "font1"))
+                fb64 = str(data.get("font_b64", ""))
+                if not fb64:
+                    err = {"type": "error", "ok": False, "message": "Empty font file."}
+                    post_fn(err)
+                    return err
+                cls._font_cache[fid] = base64.b64decode(fb64)
+                resp = {"type": "font_ready", "ok": True, "font_id": fid, "font_name": str(data.get("font_name", fid))}
+                post_fn(resp)
+                return resp
+
+            if act == "preview_3d":
+                t0 = time.perf_counter()
+                scene = data.get("scene", {}) or {}
+                parts, pal = CustomizerV3Engine.build_scene(scene, cls._image_cache, cls._font_cache)
+                bundles = []
+                min_b = [1e9, 1e9, 1e9]
+                max_b = [-1e9, -1e9, -1e9]
+                tot_tris = 0
+                open_e = 0
+                for p in parts:
+                    tot_tris += len(p["mesh"].tris)
+                    open_e += p["mesh"].count_open_edges()
+                    bd = p["mesh"].to_preview_bundle(max_tris=900)
+                    bd["name"] = p["name"]
+                    bd["hex"] = p["hex"]
+                    bundles.append(bd)
+                    if len(p["mesh"].verts) > 0:
+                        lo, hi = p["mesh"].bounds()
+                        for k in range(3):
+                            min_b[k] = min(min_b[k], float(lo[k]))
+                            max_b[k] = max(max_b[k], float(hi[k]))
+                if min_b[0] > max_b[0]:
+                    min_b, max_b = [-40.0, -20.0, 0.0], [40.0, 20.0, 4.0]
+                resp = {
+                    "type": "preview_3d_ready", "ok": True,
+                    "parts": bundles, "bounds": {"min": min_b, "max": max_b},
+                    "total_tris": tot_tris, "open_edges": open_e,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+                post_fn(resp)
+                return resp
+
+            if act == "batch_export":
+                t0 = time.perf_counter()
+                scene = data.get("scene", {}) or {}
+                raw_rows = data.get("rows", []) or []
+                bed_w = max(100.0, min(500.0, float(data.get("bed_w", 250.0))))
+                bed_h = max(100.0, min(500.0, float(data.get("bed_h", 210.0))))
+                spacing = max(2.0, min(30.0, float(data.get("spacing", 8.0))))
+                force_raised = bool(data.get("force_raised", True))
+                raw, pcnt, tot_tris, open_e = CustomizerV3Engine.build_batch_3mf(
+                    scene, raw_rows, cls._image_cache, font_cache=cls._font_cache,
+                    bed_w=bed_w, bed_h=bed_h, spacing=spacing, force_raised=force_raised,
+                )
+                slug = str(scene.get("title", "batch_v35")).strip().lower().replace(" ", "_") or "batch_v35"
+                resp = {
+                    "type": "export_ready", "ok": True,
+                    "filename": f"orca_{slug}_batch_{min(30, max(1, len(raw_rows)))}.3mf",
+                    "mime": "model/3mf",
+                    "b64": base64.b64encode(raw).decode("ascii"),
+                    "parts_count": pcnt, "total_tris": tot_tris, "open_edges": open_e,
+                    "engine": ("manifold3d" if m3d is not None else "native"),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+                post_fn(resp)
+                return resp
+
             if act == "export":
                 t0 = time.perf_counter()
                 scene = data.get("scene", {}) or {}
                 fmt = str(data.get("format", "3mf")).lower()
-                parts, pal = CustomizerV3Engine.build_scene(scene, cls._image_cache)
+                parts, pal = CustomizerV3Engine.build_scene(scene, cls._image_cache, cls._font_cache)
                 open_e = sum(p["mesh"].count_open_edges() for p in parts)
                 tot_tris = sum(len(p["mesh"].tris) for p in parts)
                 slug = str(scene.get("title", "customizer_v3")).strip().lower().replace(" ", "_") or "customizer_v3"
@@ -2284,7 +2819,7 @@ class CustomizerV3Controller:
 # 7. Canva-Style Visual Drag-and-Drop 3D Studio UI (Isolated Dark-Mode CSS)
 # =============================================================================
 PANEL_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.1.0</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.5.0</title>
 <style>
 :root{--cs-bg:#0b1120;--cs-card:#111827;--cs-card2:#162033;--cs-border:#1f2937;--cs-fg:#f1f5f9;--cs-muted:#94a3b8;--cs-pri:#0ea5e9;--cs-pri2:#38bdf8;--cs-amb:#f59e0b;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
@@ -2335,11 +2870,22 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
 .status{flex:1;font-size:11px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:4px 8px;border-radius:6px;background:#0f172a;border:1px solid #1f2937;}
 .status.ok{color:#4ade80;border-color:#166534;background:#052e1655;}
 .status.err{color:#fca5a5;border-color:#7f1d1d;background:#450a0a55;}
+.view-sw{display:inline-flex;background:#0f172a;border:1px solid #334155;border-radius:7px;padding:2px;gap:2px;}
+.view-sw button{border:none !important;padding:3px 9px !important;border-radius:5px !important;font-size:11px !important;}
+.bar3d{display:none;align-items:center;gap:6px;padding:4px 10px;background:#111827ee;border:1px solid #1f2937;border-radius:8px;margin-bottom:6px;flex-wrap:wrap;z-index:5;}
+.bar3d.show{display:flex;}
+.modal-bg{position:fixed;inset:0;background:rgba(2,6,23,0.78);display:none;align-items:center;justify-content:center;z-index:50;padding:14px;}
+.modal-bg.show{display:flex;}
+.modal{width:100%;max-width:460px;background:#111827;border:1px solid #334155;border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:0 16px 40px rgba(0,0,0,0.6);}
+.warn-box{font-size:10.5px;color:#fbbf24;background:#78350f44;border:1px solid #f59e0b66;border-radius:6px;padding:5px 8px;line-height:1.35;}
+.proj-row{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:#0f172a;border:1px solid #1f2937;border-radius:6px;font-size:11px;}
+.toast{position:fixed;top:54px;right:18px;z-index:60;background:#052e16ee;border:1.5px solid #22c55e;color:#dcfce7;border-radius:10px;padding:10px 14px;box-shadow:0 12px 30px rgba(0,0,0,0.55);display:none;align-items:center;gap:10px;max-width:420px;font-size:12px;}
+.toast.show{display:flex;}
 </style></head>
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v3.1.0 · C++ Engine</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v3.5.0 · 3D Pro Studio</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
       <optgroup label="Keychains, Beads &amp; Tags">
         <option value="keychain">Keychain / Name Tag</option>
@@ -2373,12 +2919,16 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
         <option value="rubber_stamp">Rubber / TPU Stamp (Mirrored)</option>
       </optgroup>
     </select>
+    <div class="view-sw">
+      <button type="button" class="tbtn active" id="btnView2D">2D Editor</button>
+      <button type="button" class="tbtn" id="btnView3D">3D Preview</button>
+    </div>
     <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
     <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
     <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap">Snap</button>
     <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View">Front</button>
-    <button type="button" class="tbtn" id="btnSaveLocal" title="Save Project Locally">Save</button>
-    <button type="button" class="tbtn" id="btnLoadLocal" title="Load Saved Project">Load</button>
+    <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON">Projects</button>
+    <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator (Auto-Nest)">Batch</button>
     <div style="flex:1;"></div>
     <select id="langSel" style="width:62px;">
       <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
@@ -2404,11 +2954,14 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
       <button type="button" class="addbtn" data-add="shape">⬟ <span data-i18n="el_shape">Shape/Hole</span></button>
       <div class="rail-lbl" data-i18n="add_hw">Hardware</div>
       <button type="button" class="addbtn" data-add="loop">🔗 <span data-i18n="el_loop">Loop</span></button>
+      <button type="button" class="addbtn" data-add="hole">⭕ <span data-i18n="el_hole">Hole</span></button>
       <button type="button" class="addbtn" data-add="nfc">📡 <span data-i18n="el_nfc">NFC / Mag</span></button>
       <div style="flex:1;"></div>
       <button type="button" class="tbtn" id="btnBaseFocus" style="width:100%;justify-content:center;">⚙️ Base</button>
       <input type="file" id="imgUpload" accept="image/*,.svg" style="display:none;">
       <input type="file" id="iconUpload" accept="image/*,.svg" style="display:none;">
+      <input type="file" id="fontUpload" accept=".ttf,.otf" style="display:none;">
+      <input type="file" id="jsonImport" accept=".json" style="display:none;">
     </div>
 
     <div class="stage-wrap">
@@ -2416,7 +2969,17 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
         <span id="hudInfo">Click to select · Drag to move · Corner to resize · Top dot to rotate</span>
         <span id="hudDim">68 × 32 × 3.0 mm</span>
       </div>
+      <div class="bar3d" id="bar3d">
+        <button type="button" class="tbtn active" data-cam="orbit">Orbit</button>
+        <button type="button" class="tbtn" data-cam="top">Top</button>
+        <button type="button" class="tbtn" data-cam="front">Front</button>
+        <button type="button" class="tbtn" data-cam="bottom">Bottom PEI</button>
+        <span style="font-size:10.5px;color:#94a3b8;margin-left:4px;">Explode Z:</span>
+        <input type="range" id="explodeZ" min="0" max="12" step="0.5" value="0" style="width:85px;">
+        <button type="button" class="tbtn" id="btnRef3D">Refresh 3D</button>
+      </div>
       <canvas id="stage" width="580" height="370"></canvas>
+      <canvas id="stage3d" width="640" height="390" style="display:none;background:#0b1120;border:1px solid #1f2937;border-radius:10px;max-width:100%;max-height:calc(100vh - 150px);cursor:grab;"></canvas>
     </div>
 
     <div class="insp">
@@ -2436,10 +2999,63 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
   </div>
 </div>
 
+<div class="toast" id="toastBanner">
+  <span style="font-size:18px;">✅</span>
+  <div style="flex:1;line-height:1.35;" id="toastText">Exported!</div>
+  <button type="button" class="tbtn" id="btnCloseToast" style="padding:2px 6px;">✕</button>
+</div>
+
+<div class="modal-bg" id="batchModal">
+  <div class="modal" style="max-width:680px;">
+    <div class="sec-h"><span>📦 Visual Batch Generator (Auto-Nest .3MF)</span><button type="button" class="tbtn" id="btnCloseBatch">✕</button></div>
+    <div style="font-size:11px;color:#94a3b8;">Paste 1–30 lines (<code>Name</code> or <code>Name | QR_URL</code>), adjust bed &amp; spacing, preview the layout below, then click <b>Generate Batch .3MF</b>.</div>
+    <div class="g2" style="grid-template-columns:1fr 1.25fr;gap:10px;align-items:stretch;">
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <textarea id="batchRows" rows="7" placeholder="ALICE&#10;BRUNO | https://orcaslicer.com&#10;CARLA&#10;DIEGO">ALICE
+BRUNO
+CARLA
+DIEGO</textarea>
+        <div class="g3">
+          <div class="fld"><label>Spacing (mm)</label><input type="number" id="batchSpacing" min="2" max="30" step="1" value="8"></div>
+          <div class="fld"><label>Bed W (mm)</label><input type="number" id="batchBedW" min="120" max="450" step="10" value="250"></div>
+          <div class="fld"><label>Bed H (mm)</label><input type="number" id="batchBedH" min="120" max="450" step="10" value="210"></div>
+        </div>
+        <label class="chk"><input type="checkbox" id="batchRaised" checked> Raised 3D Letters on Top (Recommended)</label>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#38bdf8;font-weight:700;">
+          <span>Live Bed Nest Preview</span>
+          <span id="batchMeta">4 items</span>
+        </div>
+        <canvas id="batchPrevCv" width="360" height="230" style="width:100%;height:210px;background:#080e1a;border:1px solid #334155;border-radius:8px;"></canvas>
+      </div>
+    </div>
+    <div class="g2">
+      <button type="button" class="tbtn" id="btnBatchCancel" style="justify-content:center;">Cancel</button>
+      <button type="button" class="tbtn pri" id="btnBatchGo" style="justify-content:center;">⬇️ Generate Batch .3MF</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="projModal">
+  <div class="modal">
+    <div class="sec-h"><span>💾 Portable Projects (.JSON &amp; Gallery)</span><button type="button" class="tbtn" id="btnCloseProj">✕</button></div>
+    <div class="g2">
+      <input type="text" id="projNameInp" placeholder="Project name (e.g. Cafe Tag)">
+      <button type="button" class="tbtn pri" id="btnSaveNamed" style="justify-content:center;">Save Project</button>
+    </div>
+    <div id="projListBox" style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;"></div>
+    <div class="g2">
+      <button type="button" class="tbtn" id="btnExpJson" style="justify-content:center;">⬇️ Export .JSON</button>
+      <button type="button" class="tbtn" id="btnImpJson" style="justify-content:center;">⬆️ Import .JSON</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const I18N = {
-  en:{add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_nfc:"NFC / Mag",lbl_layers:"Layers",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export .STL"},
-  pt:{add_el:"Adicionar",add_hw:"Encaixes",el_text:"Texto",el_img:"Imagem",el_qr:"QR Code",el_icon:"Ícone",el_shape:"Forma/Furo",el_loop:"Argola",el_nfc:"NFC / Ímã",lbl_layers:"Camadas",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
+  en:{add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_hole:"Hole",el_nfc:"NFC / Mag",lbl_layers:"Layers",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export .STL"},
+  pt:{add_el:"Adicionar",add_hw:"Encaixes",el_text:"Texto",el_img:"Imagem",el_qr:"QR Code",el_icon:"Ícone",el_shape:"Forma/Furo",el_loop:"Argola",el_hole:"Furo",el_nfc:"NFC / Ímã",lbl_layers:"Camadas",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
   es:{add_el:"Añadir",add_hw:"Herrajes",el_text:"Texto",el_img:"Imagen",el_qr:"Código QR",el_icon:"Icono",el_shape:"Forma/Hueco",el_loop:"Anilla",el_nfc:"NFC / Imán",lbl_layers:"Capas",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
   de:{add_el:"Elemente",add_hw:"Zubehör",el_text:"Text",el_img:"Bild",el_qr:"QR-Code",el_icon:"Symbol",el_shape:"Form/Loch",el_loop:"Öse",el_nfc:"NFC / Mag",lbl_layers:"Ebenen",btn_3mf:"⬇️ Multicolor .3MF",btn_stl:"⬇️ .STL"},
   fr:{add_el:"Ajouter",add_hw:"Fixations",el_text:"Texte",el_img:"Image",el_qr:"Code QR",el_icon:"Icône",el_shape:"Forme/Trou",el_loop:"Anneau",el_nfc:"NFC / Aimant",lbl_layers:"Calques",btn_3mf:"⬇️ Exporter .3MF",btn_stl:"⬇️ Exporter .STL"},
@@ -2475,6 +3091,11 @@ let activeGuides = {x:false, y:false};
 let pendingImgTargetId = null;
 let drawFreeMode = false;
 let freeStroke = [];
+let viewMode = "2d";
+let preview3dData = null;
+let cam3d = {yaw: -0.62, pitch: 0.58, zoom: 1.0, explode: 0.0};
+let customFonts = {}; // font_id -> {name, cssFamily}
+let pendingFontTargetId = null;
 
 function makeTemplate(key){
   const t = {
@@ -3139,6 +3760,27 @@ function drawStage(){
     if (b.builder === "paracord_beads" && l.type === "text") return;
     const p = mmToPx(l.x, l.y);
     const lwPx = l.w * s, lhPx = l.h * s;
+    const isHole = l.type === "hole";
+    if (isHole) {
+      const diamPx = (l.diam || 5.0) * s;
+      const rimPx = (l.rim_od || 0) * s;
+      const rMm = Math.max(l.diam || 5.0, l.rim_od || 0) * 0.5;
+      const edgeWarn = (Math.abs(l.x) + rMm > b.w * 0.5 - 1.8) || (Math.abs(l.y) + rMm > b.h * 0.5 - 1.8);
+      ctx.save();
+      if (rimPx > diamPx + 1.2 * s) {
+        ctx.beginPath(); ctx.arc(p.x, p.y, rimPx * 0.5, 0, Math.PI * 2);
+        ctx.fillStyle = b.color; ctx.fill();
+        ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.4; ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(p.x, p.y, diamPx * 0.5, 0, Math.PI * 2);
+      ctx.fillStyle = "#090f1d"; ctx.fill();
+      ctx.strokeStyle = edgeWarn ? "#f59e0b" : (l.id === selId ? "#38bdf8" : "#ef4444");
+      ctx.lineWidth = edgeWarn ? 2.4 : 1.8;
+      if (l.through === false) ctx.setLineDash([4, 3]);
+      ctx.stroke(); ctx.setLineDash([]);
+      ctx.restore();
+      return;
+    }
     const isNfc = l.type === "nfc";
     if (!backView && isNfc) {
       ctx.save();
@@ -3174,7 +3816,7 @@ function drawStage(){
         ctx.fillStyle = l.color; ctx.fill();
       }
     } else if (l.type === "text") {
-      const fFam = FONT_MAP[l.font || "sans"] || FONT_MAP.sans;
+      const fFam = (l.font_id && customFonts[l.font_id]) ? `"${customFonts[l.font_id].cssFamily}",sans-serif` : (FONT_MAP[l.font || "sans"] || FONT_MAP.sans);
       const lines = String(l.text || "TEXT").split("\n");
       const lineH = lhPx / Math.max(1, lines.length);
       let fsz = Math.max(8, lineH * 0.86);
@@ -3386,6 +4028,7 @@ function renderLayersList(){
                   l.type === "image" ? ("🖼️ Image") :
                   l.type === "icon" ? ("⭐ " + (l.icon || "Icon")) :
                   l.type === "loop" ? ("🔗 Loop") :
+                  l.type === "hole" ? ("⭕ Hole Ø" + (l.diam || 5)) :
                   l.type === "nfc" ? ("📡 " + (l.preset || "NFC")) :
                   ("⬟ " + (l.shape || "Shape"));
     div.innerHTML = '<span class="ldot" style="background:' + (l.color || "#38bdf8") + '"></span><span class="lname"></span><span style="font-size:10px;color:#64748b;">' + (l.mode === "cut" ? "CUT" : (l.type === "loop" ? "EXT" : "")) + '</span>';
@@ -3554,16 +4197,17 @@ function renderInspector(){
       <div class="sec-h"><span>⚙️ 3D Base Settings</span></div>
       <div style="font-size:10.5px;font-weight:700;color:#38bdf8;background:#0ea5e918;border:1px solid #0ea5e944;border-radius:6px;padding:5px 8px;">${modeBadges[bld] || "🎨 Custom 3D"}</div>
       ${kcStyleHtml}
-      ${bld !== "paracord_beads" ? `<div class="fld"><label>Base Shape</label><select id="b_shape">${shapeOpts}</select></div>` : ""}
+      ${bld !== "paracord_beads" ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>Base Shape</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">Sticker Outline</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
       <div class="g3">
         <div class="fld"><label>Width</label><input type="number" id="b_w" min="20" max="240" value="${b.w}"></div>
         <div class="fld"><label>Height</label><input type="number" id="b_h" min="20" max="240" value="${b.h}"></div>
         <div class="fld"><label>Thick</label><input type="number" id="b_t" min="1.2" max="20" step="0.2" value="${b.t}"></div>
       </div>
       ${extraNumHtml}
-      <div class="g2">
-        <div class="fld"><label>Corner R (mm)</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
-        ${isMono ? `<div class="fld"><label>Geometry</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">1-Color Relief</div></div>` : `<div class="fld"><label>Base Color</label><input type="color" id="b_col" value="${b.color}"></div>`}
+      <div class="g3">
+        <div class="fld"><label>Corner R</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
+        <div class="fld"><label>Bevel (mm)</label><input type="number" id="b_bevel" min="0" max="1.5" step="0.1" value="${b.bevel_mm || 0}"></div>
+        ${isMono ? `<div class="fld"><label>Geometry</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">1-Color</div></div>` : `<div class="fld"><label>Base Color</label><input type="color" id="b_col" value="${b.color}"></div>`}
       </div>
       ${printModeHtml}
       ${accHtml}
@@ -3612,6 +4256,9 @@ function renderInspector(){
     bind("b_h", e => { b.h = Math.max(20, parseFloat(e.target.value) || 30); drawStage(); });
     bind("b_t", e => { b.t = Math.max(1.2, parseFloat(e.target.value) || 3.0); drawStage(); });
     bind("b_cr", e => { b.corner_r = Math.max(0, parseFloat(e.target.value) || 0); drawStage(); });
+    bind("b_bevel", e => { b.bevel_mm = Math.max(0, Math.min(1.5, parseFloat(e.target.value) || 0)); drawStage(); });
+    const bqc = box.querySelector("#btnQuickContour");
+    if (bqc) bqc.onclick = () => { pushUndo(); b.shape = "auto_contour"; b.contour_margin = b.contour_margin || 4; refreshAll(); };
     bind("b_col", e => { b.color = e.target.value; drawStage(); });
     bind("b_rim", e => { b.border_rim = e.target.checked; drawStage(); });
     bind("b_rimh", e => { b.rim_h = Math.max(0.4, parseFloat(e.target.value) || 1.0); drawStage(); });
@@ -3630,6 +4277,10 @@ function renderInspector(){
           <label class="chk"><input type="checkbox" id="e_bold" ${l.bold !== false ? "checked" : ""}> Bold</label>
           <label class="chk"><input type="checkbox" id="e_ital" ${l.italic ? "checked" : ""}> Italic</label>
         </div>
+      </div>
+      <div class="g2" style="align-items:center;">
+        <button type="button" class="tbtn" id="btnUpFont" style="justify-content:center;">🔤 Upload .TTF / .OTF</button>
+        ${l.font_id && customFonts[l.font_id] ? `<button type="button" class="tbtn danger" id="btnClrFont" style="justify-content:center;">Reset (${customFonts[l.font_id].name.slice(0,12)})</button>` : `<span style="font-size:10px;color:#64748b;">Built-in or Custom</span>`}
       </div>`;
   } else if (l.type === "qr") {
     extra = `
@@ -3671,8 +4322,24 @@ function renderInspector(){
         <div class="fld"><label>Outer Ø (mm)</label><input type="number" id="e_od" min="6" max="20" step="0.4" value="${l.od || 10.4}"></div>
         <div class="fld"><label>Hole Ø (mm)</label><input type="number" id="e_id" min="2" max="14" step="0.2" value="${l.id_mm || 4.8}"></div>
       </div>`;
-  } else if (l.type === "nfc") {
+  } else if (l.type === "hole") {
+    const rH = Math.max(l.diam || 5, l.rim_od || 0) * 0.5;
+    const warnH = (Math.abs(l.x) + rH > scene.base.w * 0.5 - 1.8) || (Math.abs(l.y) + rH > scene.base.h * 0.5 - 1.8);
     extra = `
+      ${warnH ? `<div class="warn-box">⚠️ Edge clearance &lt; 1.8 mm! Move inward to avoid weak wall.</div>` : ""}
+      <div class="g2">
+        <div class="fld"><label>Hole Ø (mm)</label><input type="number" id="e_hdiam" min="1.5" max="40" step="0.5" value="${l.diam || 5.0}"></div>
+        <div class="fld"><label>Eyelet Rim Ø</label><input type="number" id="e_hrim" min="0" max="50" step="0.5" value="${l.rim_od || 0}"></div>
+      </div>
+      <div class="g2" style="align-items:center;">
+        <label class="chk"><input type="checkbox" id="e_hthru" ${l.through !== false ? "checked" : ""}> Through-Hole</label>
+        ${l.through === false ? `<div class="fld"><label>Depth (mm)</label><input type="number" id="e_hdep" min="0.6" max="15" step="0.2" value="${l.depth || 2.0}"></div>` : ""}
+      </div>`;
+  } else if (l.type === "nfc") {
+    const dCur = l.custom_diam || NFC_DIAMS[l.preset || "nfc_25_recess"] || 25.6;
+    const warnN = (Math.abs(l.x) + dCur * 0.5 > scene.base.w * 0.5 - 1.8) || (Math.abs(l.y) + dCur * 0.5 > scene.base.h * 0.5 - 1.8);
+    extra = `
+      ${warnN ? `<div class="warn-box">⚠️ Pocket &lt; 1.8 mm from base border!</div>` : ""}
       <div class="fld"><label>NFC / Magnet Preset</label>
         <select id="e_nfc">
           <option value="nfc_25_recess">NFC 25mm Recess + Cap</option>
@@ -3682,10 +4349,15 @@ function renderInspector(){
           <option value="mag_8x3">Magnet 8×3mm Recess</option>
           <option value="mag_10x2">Magnet 10×2mm Recess</option>
         </select>
-      </div>`;
+      </div>
+      <div class="g2">
+        <div class="fld"><label>Custom Ø (mm)</label><input type="number" id="e_ndiam" min="4" max="50" step="0.2" value="${dCur}"></div>
+        <div class="fld"><label>Depth (mm)</label><input type="number" id="e_ndep" min="0.4" max="12" step="0.2" value="${l.custom_depth || 1.2}"></div>
+      </div>
+      <label class="chk"><input type="checkbox" id="e_nemb" ${l.embedded ? "checked" : ""}> Sealed Cavity (Pause-to-Insert)</label>`;
   }
 
-  const showStyle = (l.type !== "loop" && l.type !== "nfc");
+  const showStyle = (l.type !== "loop" && l.type !== "nfc" && l.type !== "hole");
   box.innerHTML = `
     <div class="sec-h"><span>✨ ${l.type.toUpperCase()}</span><button type="button" class="tbtn" id="btnBackBase" style="padding:2px 6px;font-size:10px;">Base ↗</button></div>
     ${extra}
@@ -3745,6 +4417,10 @@ function renderInspector(){
     bnd("e_font", e => { l.font = e.target.value; drawStage(); });
     bnd("e_bold", e => { l.bold = e.target.checked; drawStage(); });
     bnd("e_ital", e => { l.italic = e.target.checked; drawStage(); });
+    const buf = box.querySelector("#btnUpFont");
+    if (buf) buf.onclick = () => { pendingFontTargetId = l.id; document.getElementById("fontUpload").click(); };
+    const bcf = box.querySelector("#btnClrFont");
+    if (bcf) bcf.onclick = () => { delete l.font_id; refreshAll(); };
   } else if (l.type === "qr") {
     box.querySelector("#e_qr").value = l.qr_text || "";
     let qrT = null;
@@ -3776,13 +4452,23 @@ function renderInspector(){
   } else if (l.type === "loop") {
     bnd("e_od", e => { l.od = Math.max(6, parseFloat(e.target.value)||10.4); drawStage(); });
     bnd("e_id", e => { l.id_mm = Math.max(2, parseFloat(e.target.value)||4.8); drawStage(); });
+  } else if (l.type === "hole") {
+    bnd("e_hdiam", e => { l.diam = Math.max(1.5, Math.min(40, parseFloat(e.target.value)||5)); l.w = l.diam; l.h = l.diam; drawStage(); renderLayersList(); });
+    bnd("e_hrim", e => { l.rim_od = Math.max(0, Math.min(50, parseFloat(e.target.value)||0)); drawStage(); });
+    bnd("e_hthru", e => { l.through = e.target.checked; refreshAll(); });
+    if (box.querySelector("#e_hdep")) bnd("e_hdep", e => { l.depth = Math.max(0.6, parseFloat(e.target.value)||2); });
   } else if (l.type === "nfc") {
     box.querySelector("#e_nfc").value = l.preset || "nfc_25_recess";
     bnd("e_nfc", e => {
       l.preset = e.target.value;
       const d = NFC_DIAMS[l.preset] || 25.6;
-      l.w = d; l.h = d; drawStage(); renderLayersList();
+      l.custom_diam = d; l.w = d; l.h = d;
+      l.embedded = (l.preset === "nfc_25_embed");
+      refreshAll();
     });
+    bnd("e_ndiam", e => { const d = Math.max(4, Math.min(50, parseFloat(e.target.value)||25.6)); l.custom_diam = d; l.w = d; l.h = d; drawStage(); });
+    bnd("e_ndep", e => { l.custom_depth = Math.max(0.4, Math.min(12, parseFloat(e.target.value)||1.2)); });
+    bnd("e_nemb", e => { l.embedded = e.target.checked; });
   }
 }
 
@@ -3806,7 +4492,7 @@ function rasterizeTextLayer(l){
   const h = Math.max(24, Math.min(220, Math.round(l.h * scalePx)));
   const c = document.createElement("canvas"); c.width = w; c.height = h;
   const ctx = c.getContext("2d");
-  const fFam = FONT_MAP[l.font || "sans"] || FONT_MAP.sans;
+  const fFam = (l.font_id && customFonts[l.font_id]) ? `"${customFonts[l.font_id].cssFamily}",sans-serif` : (FONT_MAP[l.font || "sans"] || FONT_MAP.sans);
   const wt = (l.font === "impact" || l.bold === false) ? "normal" : "bold";
   const st = l.italic ? "italic " : "";
   let fsz = Math.max(12, (h / Math.max(1, lines.length)) * 0.84);
@@ -3822,13 +4508,39 @@ function rasterizeTextLayer(l){
   return {mask_b64: btoa(bin), mask_w: w, mask_h: h};
 }
 
+function rasterizeCharMasksForText(txt, l){
+  const out = {};
+  const chars = Array.from(String(txt || "ORCA").trim().slice(0, 10)).filter(c => !/\s/.test(c));
+  const fFam = (l.font_id && customFonts[l.font_id]) ? `"${customFonts[l.font_id].cssFamily}",sans-serif` : (FONT_MAP[l.font || "sans"] || FONT_MAP.sans);
+  const wt = (l.font === "impact" || l.bold === false) ? "normal" : "bold";
+  const st = l.italic ? "italic " : "";
+  chars.forEach(ch => {
+    if (out[ch]) return;
+    const sz = 48;
+    const c = document.createElement("canvas"); c.width = sz; c.height = sz;
+    const ctx = c.getContext("2d");
+    ctx.font = st + wt + " 34px " + fFam;
+    const tw = Math.max(1, ctx.measureText(ch).width);
+    if (tw > sz * 0.84) ctx.font = st + wt + " " + Math.max(16, Math.round(34 * (sz * 0.84 / tw))) + "px " + fFam;
+    ctx.fillStyle = "#FFFFFF"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(ch, sz * 0.5, sz * 0.54);
+    const data = ctx.getImageData(0, 0, sz, sz).data;
+    const alpha = new Uint8Array(sz * sz);
+    for (let i = 0; i < sz * sz; i++) alpha[i] = data[i * 4 + 3] >= 120 ? 255 : 0;
+    let bin = ""; for (let i = 0; i < alpha.length; i += 0x8000) bin += String.fromCharCode.apply(null, alpha.subarray(i, i + 0x8000));
+    out[ch] = {b64: btoa(bin), w: sz, h: sz};
+  });
+  return out;
+}
+
 function doExport(fmt){
   showStatus("⏳ Compiling watertight " + fmt.toUpperCase() + " with manifold3d...", "");
   const payload = JSON.parse(JSON.stringify(scene));
   payload.layers.forEach(l => {
-    if (l.type === "text" && !l.hidden) {
+    if (l.type === "text" && !l.hidden && !l.font_id) {
       const r = rasterizeTextLayer(l);
       l.mask_b64 = r.mask_b64; l.mask_w = r.mask_w; l.mask_h = r.mask_h;
+      if (payload.base && payload.base.builder === "paracord_beads") l.char_masks = rasterizeCharMasksForText(l.text, l);
     }
   });
   sendMsg({action:"export", format:fmt, scene:payload});
@@ -3846,7 +4558,8 @@ document.querySelectorAll(".addbtn").forEach(btn => {
     else if (t === "icon") lyr = {id:mkId(),type:"icon",x:0,y:0,w:16,h:16,rot:0,z_h:0.8,color:"#F59E0B",mode:defMode,icon:"heart"};
     else if (t === "shape") lyr = {id:mkId(),type:"shape",x:0,y:0,w:18,h:18,rot:0,z_h:1.0,color:"#38BDF8",mode:defMode,shape:"circle",through:true};
     else if (t === "loop") lyr = {id:mkId(),type:"loop",x:-(scene.base.w*0.5 + 4),y:0,w:10.4,h:10.4,rot:0,z_h:scene.base.t,color:scene.base.color,mode:"raise",od:10.4,id_mm:4.8};
-    else if (t === "nfc") lyr = {id:mkId(),type:"nfc",x:0,y:0,w:25.6,h:25.6,rot:0,z_h:0.8,color:"#F59E0B",mode:"cut",preset:"nfc_25_recess"};
+    else if (t === "hole") lyr = {id:mkId(),type:"hole",x:-(scene.base.w*0.35),y:0,w:5.0,h:5.0,rot:0,diam:5.0,rim_od:0,through:true,depth:2.0,color:"#EF4444",mode:"cut"};
+    else if (t === "nfc") lyr = {id:mkId(),type:"nfc",x:0,y:0,w:25.6,h:25.6,rot:0,z_h:0.8,color:"#F59E0B",mode:"cut",preset:"nfc_25_recess",custom_diam:25.6,custom_depth:1.2,embedded:false};
     else if (t === "image") {
       lyr = {id:mkId(),type:"image",x:0,y:0,w:30,h:30,rot:0,z_h:0.8,color:"#FFFFFF",mode:defMode,img_id:"",img_colors:4,img_bgtol:16,img_rembg:true};
       scene.layers.push(lyr); selId = lyr.id; refreshAll();
@@ -4088,26 +4801,308 @@ document.querySelectorAll(".recbtn").forEach(btn => {
     showStatus("Recipe loaded: " + btn.textContent, "ok");
   };
 });
-const STORAGE_KEY = "orca_customizer_studio_v31_saved";
-document.getElementById("btnSaveLocal").onclick = () => {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(scene));
-    showStatus("Project saved locally in browser storage.", "ok");
-  } catch (err) {
-    showStatus("Could not save to localStorage.", "err");
-  }
+// Custom .TTF / .OTF Font Upload
+document.getElementById("fontUpload").onchange = ev => {
+  const f = ev.target.files && ev.target.files[0]; if (!f) return;
+  const target = scene.layers.find(x => x.id === pendingFontTargetId);
+  if (!target) return;
+  const rd = new FileReader();
+  rd.onload = async e => {
+    try {
+      const buf = e.target.result;
+      const fid = "fnt_" + Date.now();
+      const fam = "OrcaCust_" + fid;
+      const ff = new FontFace(fam, buf);
+      await ff.load();
+      document.fonts.add(ff);
+      customFonts[fid] = {name: f.name, cssFamily: fam};
+      target.font_id = fid;
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      sendMsg({action:"upload_font", font_id:fid, font_name:f.name, font_b64:btoa(bin)});
+      refreshAll();
+      showStatus("✅ Font loaded: " + f.name, "ok");
+    } catch (err) {
+      showStatus("⚠️ Could not load font: " + err.message, "err");
+    }
+    ev.target.value = "";
+  };
+  rd.readAsArrayBuffer(f);
 };
-document.getElementById("btnLoadLocal").onclick = () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) { showStatus("No saved project found yet.", "err"); return; }
-    pushUndo();
-    scene = JSON.parse(raw);
-    selId = null; syncAllQRs(); refreshAll();
-    showStatus("Saved project restored.", "ok");
-  } catch (err) {
-    showStatus("Could not load saved project.", "err");
+
+// Real 3D Shaded Orbit Viewport
+function request3DPreview(){
+  showStatus("⏳ Generating 3D preview mesh...", "");
+  const payload = JSON.parse(JSON.stringify(scene));
+  payload.layers.forEach(l => {
+    if (l.type === "text" && !l.hidden && !l.font_id) {
+      const r = rasterizeTextLayer(l);
+      l.mask_b64 = r.mask_b64; l.mask_w = r.mask_w; l.mask_h = r.mask_h;
+      if (payload.base && payload.base.builder === "paracord_beads") l.char_masks = rasterizeCharMasksForText(l.text, l);
+    }
+  });
+  sendMsg({action:"preview_3d", scene:payload});
+}
+
+function draw3DStage(){
+  const cv = document.getElementById("stage3d");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#080e1a"; ctx.fillRect(0, 0, W, H);
+  if (!preview3dData || !preview3dData.parts || !preview3dData.parts.length) {
+    ctx.fillStyle = "#94a3b8"; ctx.font = "13px system-ui,sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("Loading 3D preview...", W * 0.5, H * 0.5);
+    return;
   }
+  const bMin = preview3dData.bounds.min, bMax = preview3dData.bounds.max;
+  const cx = 0.5 * (bMin[0] + bMax[0]), cy = 0.5 * (bMin[1] + bMax[1]), cz = 0.5 * (bMin[2] + bMax[2]);
+  const span = Math.max(25, bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]);
+  const sc = Math.min(W, H) * 0.66 / span * cam3d.zoom;
+  const cyaw = Math.cos(cam3d.yaw), syaw = Math.sin(cam3d.yaw);
+  const cpch = Math.cos(cam3d.pitch), spch = Math.sin(cam3d.pitch);
+  const proj = (x, y, z) => {
+    const dx = x - cx, dy = y - cy, dz = z - cz;
+    const x1 = dx * cyaw - dy * syaw;
+    const y1 = dx * syaw + dy * cyaw;
+    const y2 = y1 * cpch - dz * spch;
+    const z2 = y1 * spch + dz * cpch;
+    return [W * 0.5 + x1 * sc, H * 0.52 - z2 * sc, y2];
+  };
+  ctx.strokeStyle = "rgba(56,189,248,0.12)"; ctx.lineWidth = 1;
+  const gHalf = Math.ceil(span * 0.65 / 10) * 10;
+  for (let g = -gHalf; g <= gHalf; g += 10) {
+    const a = proj(cx + g, cy - gHalf, 0), b = proj(cx + g, cy + gHalf, 0);
+    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    const c = proj(cx - gHalf, cy + g, 0), d = proj(cx + gHalf, cy + g, 0);
+    ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]); ctx.stroke();
+  }
+  const lx = 0.38, ly = -0.52, lz = 0.76;
+  const faces = [];
+  preview3dData.parts.forEach((p, pIdx) => {
+    const zOff = pIdx === 0 ? 0 : cam3d.explode * (0.4 + pIdx * 0.5);
+    const v = p.v, f = p.f, hx = p.hex || "#38BDF8";
+    const r0 = parseInt(hx.slice(1,3),16)||120, g0 = parseInt(hx.slice(3,5),16)||140, b0 = parseInt(hx.slice(5,7),16)||180;
+    const pv = new Array(v.length);
+    for (let i = 0; i < v.length; i++) pv[i] = proj(v[i][0], v[i][1], v[i][2] + zOff);
+    for (let i = 0; i < f.length; i++) {
+      const a = f[i][0], b = f[i][1], c = f[i][2];
+      const pa = pv[a], pb = pv[b], pc = pv[c];
+      const ux = pb[0] - pa[0], uy = pb[1] - pa[1], vx = pc[0] - pa[0], vy = pc[1] - pa[1];
+      if (ux * vy - uy * vx > 0) continue;
+      const va = v[a], vb = v[b], vc = v[c];
+      const e1x = vb[0]-va[0], e1y = vb[1]-va[1], e1z = vb[2]-va[2];
+      const e2x = vc[0]-va[0], e2y = vc[1]-va[1], e2z = vc[2]-va[2];
+      let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      const diff = Math.max(0.22, Math.min(1.0, 0.34 + 0.66 * Math.max(0, nx*lx + ny*ly + nz*lz)));
+      const depth = (pa[2] + pb[2] + pc[2]) / 3;
+      faces.push({d: depth, p: [pa, pb, pc], col: `rgb(${Math.round(r0*diff)},${Math.round(g0*diff)},${Math.round(b0*diff)})`});
+    }
+  });
+  faces.sort((a, b) => b.d - a.d);
+  for (let i = 0; i < faces.length; i++) {
+    const fc = faces[i];
+    ctx.beginPath();
+    ctx.moveTo(fc.p[0][0], fc.p[0][1]);
+    ctx.lineTo(fc.p[1][0], fc.p[1][1]);
+    ctx.lineTo(fc.p[2][0], fc.p[2][1]);
+    ctx.closePath();
+    ctx.fillStyle = fc.col; ctx.fill();
+  }
+}
+
+(function init3DOrbit(){
+  const cv = document.getElementById("stage3d");
+  let drag3 = null;
+  cv.addEventListener("pointerdown", ev => { drag3 = {x: ev.clientX, y: ev.clientY, yaw: cam3d.yaw, pitch: cam3d.pitch}; cv.setPointerCapture(ev.pointerId); });
+  cv.addEventListener("pointermove", ev => {
+    if (!drag3) return;
+    cam3d.yaw = drag3.yaw + (ev.clientX - drag3.x) * 0.01;
+    cam3d.pitch = Math.max(-1.45, Math.min(1.45, drag3.pitch + (ev.clientY - drag3.y) * 0.01));
+    draw3DStage();
+  });
+  cv.addEventListener("pointerup", () => { drag3 = null; });
+  cv.addEventListener("wheel", ev => { ev.preventDefault(); cam3d.zoom = Math.max(0.35, Math.min(3.5, cam3d.zoom * (ev.deltaY > 0 ? 0.92 : 1.08))); draw3DStage(); }, {passive:false});
+})();
+
+function setViewMode(m){
+  viewMode = m;
+  document.getElementById("btnView2D").classList.toggle("active", m === "2d");
+  document.getElementById("btnView3D").classList.toggle("active", m === "3d");
+  document.getElementById("stage").style.display = m === "2d" ? "block" : "none";
+  document.getElementById("stage3d").style.display = m === "3d" ? "block" : "none";
+  document.getElementById("bar3d").classList.toggle("show", m === "3d");
+  document.getElementById("hudInfo").textContent = m === "3d" ? "Drag to orbit 3D · Scroll to zoom · Explode Z to inspect layers" : "Click to select · Drag to move · Corner to resize · Top dot to rotate";
+  if (m === "3d") request3DPreview();
+  else drawStage();
+}
+document.getElementById("btnView2D").onclick = () => setViewMode("2d");
+document.getElementById("btnView3D").onclick = () => setViewMode("3d");
+document.getElementById("btnRef3D").onclick = () => request3DPreview();
+document.getElementById("explodeZ").oninput = e => { cam3d.explode = parseFloat(e.target.value) || 0; draw3DStage(); };
+document.querySelectorAll("#bar3d [data-cam]").forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll("#bar3d [data-cam]").forEach(x => x.classList.remove("active"));
+    b.classList.add("active");
+    const c = b.getAttribute("data-cam");
+    if (c === "orbit") { cam3d.yaw = -0.62; cam3d.pitch = 0.58; }
+    else if (c === "top") { cam3d.yaw = 0.0; cam3d.pitch = 1.45; }
+    else if (c === "front") { cam3d.yaw = 0.0; cam3d.pitch = 0.05; }
+    else if (c === "bottom") { cam3d.yaw = 0.0; cam3d.pitch = -1.45; }
+    draw3DStage();
+  };
+});
+
+// Batch Modal with Live Visual Plate Preview
+let toastTimer = null;
+function showToast(htmlMsg){
+  const el = document.getElementById("toastBanner");
+  document.getElementById("toastText").innerHTML = htmlMsg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 6500);
+}
+document.getElementById("btnCloseToast").onclick = () => document.getElementById("toastBanner").classList.remove("show");
+
+function parseBatchLines(){
+  return String(document.getElementById("batchRows").value || "")
+    .split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(0, 30)
+    .map(s => {
+      const idx = s.indexOf("|");
+      return idx >= 0 ? {name: s.slice(0, idx).trim(), qr: s.slice(idx + 1).trim()} : {name: s, qr: ""};
+    });
+}
+function drawBatchPreview(){
+  const cv = document.getElementById("batchPrevCv");
+  if (!cv || !scene) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#080e1a"; ctx.fillRect(0, 0, W, H);
+  const items = parseBatchLines();
+  const bedW = Math.max(120, parseFloat(document.getElementById("batchBedW").value) || 250);
+  const bedH = Math.max(120, parseFloat(document.getElementById("batchBedH").value) || 210);
+  const sp = Math.max(2, parseFloat(document.getElementById("batchSpacing").value) || 8);
+  const iw = Math.max(16, Number(scene.base.w || 72));
+  const ih = Math.max(16, Number(scene.base.h || 32));
+  const sc = Math.min((W - 16) / bedW, (H - 16) / bedH);
+  const ox = (W - bedW * sc) * 0.5, oy = (H - bedH * sc) * 0.5;
+  ctx.strokeStyle = "rgba(56,189,248,0.35)"; ctx.lineWidth = 1.2;
+  ctx.strokeRect(ox, oy, bedW * sc, bedH * sc);
+  let cx = sp * 0.5, cy = sp * 0.5, fits = 0;
+  const txtLyr = (scene.layers || []).find(l => !l.hidden && l.type === "text");
+  const accCol = (txtLyr && txtLyr.color) || "#38BDF8";
+  items.forEach((it, idx) => {
+    if (cx + iw > bedW) { cx = sp * 0.5; cy += ih + sp; }
+    const x = ox + cx * sc, y = oy + (bedH - cy - ih) * sc;
+    const w = iw * sc, h = ih * sc;
+    ctx.save();
+    ctx.fillStyle = scene.base.color || "#1e293b";
+    ctx.strokeStyle = cy + ih <= bedH ? "#94a3b8" : "#f59e0b";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, Math.min(w, h) * 0.2) : ctx.rect(x, y, w, h);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = accCol;
+    ctx.font = "bold " + Math.max(7, Math.min(12, h * 0.42)) + "px system-ui,sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText((it.name || ("#" + (idx + 1))).slice(0, 12), x + w * 0.5, y + h * 0.5, Math.max(8, w - 4));
+    ctx.restore();
+    cx += iw + sp;
+    if (cy + ih <= bedH) fits++;
+  });
+  document.getElementById("batchMeta").textContent = items.length + " items (" + fits + " on plate 1 · " + Math.round(bedW) + "×" + Math.round(bedH) + "mm)";
+}
+document.getElementById("btnBatchModal").onclick = () => { drawBatchPreview(); document.getElementById("batchModal").classList.add("show"); };
+document.getElementById("btnCloseBatch").onclick = () => document.getElementById("batchModal").classList.remove("show");
+document.getElementById("btnBatchCancel").onclick = () => document.getElementById("batchModal").classList.remove("show");
+["batchRows","batchSpacing","batchBedW","batchBedH"].forEach(id => {
+  document.getElementById(id).addEventListener("input", drawBatchPreview);
+});
+document.getElementById("btnBatchGo").onclick = () => {
+  const items = parseBatchLines();
+  if (!items.length) { showStatus("⚠️ Enter at least 1 line in Batch Generator.", "err"); return; }
+  const bedW = Math.max(120, parseFloat(document.getElementById("batchBedW").value) || 250);
+  const bedH = Math.max(120, parseFloat(document.getElementById("batchBedH").value) || 210);
+  const sp = Math.max(2, parseFloat(document.getElementById("batchSpacing").value) || 8);
+  const txtLyr = (scene.layers || []).find(l => !l.hidden && l.type === "text");
+  const rowsPayload = items.map(it => {
+    const out = {name: it.name, qr: it.qr};
+    if (txtLyr && it.name && !txtLyr.font_id) {
+      const tmp = Object.assign({}, txtLyr, {text: it.name});
+      const r = rasterizeTextLayer(tmp);
+      out.mask_b64 = r.mask_b64; out.mask_w = r.mask_w; out.mask_h = r.mask_h;
+      if (scene.base && scene.base.builder === "paracord_beads") out.char_masks = rasterizeCharMasksForText(it.name, tmp);
+    }
+    return out;
+  });
+  document.getElementById("batchModal").classList.remove("show");
+  showStatus("⏳ Packing " + items.length + " items with rectpack + manifold3d...", "");
+  const payload = JSON.parse(JSON.stringify(scene));
+  const forceRaised = !!document.getElementById("batchRaised").checked;
+  sendMsg({action:"batch_export", scene:payload, rows:rowsPayload, bed_w:bedW, bed_h:bedH, spacing:sp, force_raised:forceRaised});
+};
+
+// Portable Projects Gallery + .JSON Export/Import
+function getProjectsDict(){
+  try { return JSON.parse(localStorage.getItem("orca_cust_v35_projects") || "{}"); } catch(e) { return {}; }
+}
+function renderProjectsList(){
+  const box = document.getElementById("projListBox");
+  const dict = getProjectsDict();
+  const keys = Object.keys(dict);
+  if (!keys.length) { box.innerHTML = '<div style="font-size:11px;color:#64748b;padding:6px;">No named projects saved yet.</div>'; return; }
+  box.innerHTML = "";
+  keys.forEach(k => {
+    const row = document.createElement("div"); row.className = "proj-row";
+    const nm = document.createElement("span"); nm.textContent = k; nm.style.fontWeight = "600";
+    const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px";
+    const bLd = document.createElement("button"); bLd.type = "button"; bLd.className = "tbtn"; bLd.textContent = "Load";
+    bLd.onclick = () => { pushUndo(); scene = JSON.parse(JSON.stringify(dict[k])); selId = null; syncAllQRs(); refreshAll(); document.getElementById("projModal").classList.remove("show"); showStatus("📂 Loaded: " + k, "ok"); };
+    const bDl = document.createElement("button"); bDl.type = "button"; bDl.className = "tbtn danger"; bDl.textContent = "✕";
+    bDl.onclick = () => { const d = getProjectsDict(); delete d[k]; localStorage.setItem("orca_cust_v35_projects", JSON.stringify(d)); renderProjectsList(); };
+    btns.appendChild(bLd); btns.appendChild(bDl);
+    row.appendChild(nm); row.appendChild(btns);
+    box.appendChild(row);
+  });
+}
+document.getElementById("btnProjModal").onclick = () => { renderProjectsList(); document.getElementById("projModal").classList.add("show"); };
+document.getElementById("btnCloseProj").onclick = () => document.getElementById("projModal").classList.remove("show");
+document.getElementById("btnSaveNamed").onclick = () => {
+  const nm = (document.getElementById("projNameInp").value || scene.title || "My Project").trim();
+  const d = getProjectsDict();
+  d[nm] = scene;
+  localStorage.setItem("orca_cust_v35_projects", JSON.stringify(d));
+  renderProjectsList();
+  showStatus("💾 Saved project: " + nm, "ok");
+};
+document.getElementById("btnExpJson").onclick = () => {
+  const blob = new Blob([JSON.stringify(scene, null, 2)], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = (scene.title || "customizer_project") + ".json";
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  showStatus("⬇️ Exported project .JSON", "ok");
+};
+document.getElementById("btnImpJson").onclick = () => document.getElementById("jsonImport").click();
+document.getElementById("jsonImport").onchange = ev => {
+  const f = ev.target.files && ev.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = e => {
+    try {
+      const obj = JSON.parse(e.target.result);
+      if (!obj || !obj.base || !Array.isArray(obj.layers)) throw new Error("Invalid project JSON");
+      pushUndo(); scene = obj; selId = null; syncAllQRs(); refreshAll();
+      document.getElementById("projModal").classList.remove("show");
+      showStatus("✅ Imported .JSON project: " + f.name, "ok");
+    } catch (err) {
+      showStatus("⚠️ Invalid .JSON: " + err.message, "err");
+    }
+    ev.target.value = "";
+  };
+  rd.readAsText(f);
 };
 document.getElementById("btn3mf").onclick = () => doExport("3mf");
 document.getElementById("btnStl").onclick = () => doExport("stl");
@@ -4141,7 +5136,15 @@ function onHostMessage(raw){
     const a = document.createElement("a"); a.href = url; a.download = d.filename;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 4000);
-    showStatus("✅ " + d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.engine + " · " + d.elapsed_ms + " ms)", "ok");
+    const msg = d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)";
+    showStatus("✅ " + msg, "ok");
+    showToast("<b>Export Complete!</b><br>" + msg);
+  } else if (d.type === "preview_3d_ready" && d.ok) {
+    preview3dData = d;
+    draw3DStage();
+    showStatus("✅ 3D Preview (" + d.parts.length + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)", "ok");
+  } else if (d.type === "font_ready" && d.ok) {
+    showStatus("✅ Font synced for 3D extrusion: " + d.font_name, "ok");
   } else if (d.type === "error") {
     showStatus("⚠️ " + d.message, "err");
   }
@@ -4163,10 +5166,10 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 
 
 # =============================================================================
-# 8. Native Dark-Mode v3.0.0 Configuration Page
+# 8. Native Dark-Mode v3.5.0 Configuration Page
 # =============================================================================
 CONFIG_UI_V3_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.1.0 Settings</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.5.0 Settings</title>
 <style>
 :root{
   --bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#64748b;
@@ -4202,7 +5205,7 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
 <body>
 <div class="card">
   <div class="hdr">
-    <h1>Orca Customizer Studio <span class="pill">v3.1.0 · C++ Engine</span></h1>
+    <h1>Orca Customizer Studio <span class="pill">v3.5.0 · 3D Pro Studio</span></h1>
   </div>
   <div class="sub">100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d</div>
   <div class="grid">
@@ -4318,7 +5321,7 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v3.1.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v3.5.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
@@ -4379,7 +5382,42 @@ def _run_self_test() -> None:
         raw = CustomizerV3Engine.export_3mf_bytes(parts, pal, title=name)
         assert oe == 0 and tris > 20 and len(raw) > 500, f"{name} failed: oe={oe} tris={tris}"
         print(f"  [PASS] {name}: {len(parts)} parts, {tris} tris, {oe} open edges, {len(raw)} B")
-    print(f"=== ALL 13 NATIVE UNIFIED TESTS PASSED in {(time.perf_counter()-t0)*1000:.1f} ms ===")
+    # Test 14: v3.5.0 Bevel + Hole + Custom NFC
+    sc14 = {
+        "title": "v35_hole_bevel",
+        "base": {"builder": "plaque", "shape": "rounded_rect", "w": 84, "h": 42, "t": 3.6, "bevel_mm": 0.8, "color": "#0F172A"},
+        "layers": [
+            {"id": "t1", "type": "text", "text": "PRO", "x": 4, "y": 0, "w": 36, "h": 14, "z_h": 0.8, "color": "#38BDF8"},
+            {"id": "h1", "type": "hole", "x": -32, "y": 0, "diam": 4.8, "rim_od": 9.6, "through": True},
+            {"id": "n1", "type": "nfc", "x": 20, "y": 0, "preset": "nfc_25_embed", "custom_diam": 26.0, "custom_depth": 1.2, "embedded": True},
+        ],
+    }
+    p14, pal14 = CustomizerV3Engine.build_scene(sc14, {})
+    oe14 = sum(p["mesh"].count_open_edges() for p in p14)
+    tr14 = sum(len(p["mesh"].tris) for p in p14)
+    assert oe14 == 0 and tr14 > 40, f"v35_hole_bevel failed: oe={oe14} tris={tr14}"
+    print(f"  [PASS] v35_hole_bevel: {len(p14)} parts, {tr14} tris, {oe14} open edges")
+
+    # Test 15: v3.5.0 Batch Generator (rectpack Auto-Nest)
+    sc15 = {
+        "title": "batch_tags",
+        "base": {"builder": "plaque", "shape": "pill", "w": 72, "h": 28, "t": 3.0, "color": "#0F172A"},
+        "layers": [
+            {"id": "t1", "type": "text", "text": "ORCA", "x": 0, "y": 0, "w": 46, "h": 12, "z_h": 0.8, "color": "#38BDF8"},
+        ],
+    }
+    raw15, pc15, tr15, oe15 = CustomizerV3Engine.build_batch_3mf(
+        sc15, [("ANA", ""), ("BRUNO", "https://orcaslicer.com"), ("CARLA", ""), ("DIEGO", "")], {}
+    )
+    assert oe15 == 0 and pc15 >= 4 and tr15 > 100 and len(raw15) > 2000, f"batch failed: oe={oe15} pc={pc15} tris={tr15}"
+    print(f"  [PASS] v35_batch_rectpack: {pc15} parts, {tr15} tris, {oe15} open edges, {len(raw15)} B")
+
+    # Test 16: v3.5.0 3D Preview JSON Serialization
+    p3d_resp = CustomizerV3Controller.handle_message({"action": "preview_3d", "scene": sc14}, lambda _m: None)
+    p3d_json = json.dumps(p3d_resp)
+    assert p3d_resp.get("ok") and len(p3d_resp.get("parts", [])) >= 2 and len(p3d_json) > 100, "preview_3d failed"
+    print(f"  [PASS] v35_preview_3d_json: {len(p3d_resp['parts'])} parts, {len(p3d_json)} B JSON")
+    print(f"=== ALL 16 NATIVE UNIFIED TESTS PASSED in {(time.perf_counter()-t0)*1000:.1f} ms ===")
 
 
 if __name__ == "__main__":
