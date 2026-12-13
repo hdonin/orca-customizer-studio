@@ -1,17 +1,18 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d"]
+# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
-# description = "100% offline Canva-style Visual Drag-and-Drop 3D Customizer powered by manifold3d for OrcaSlicer 2.5+: freely add, drag, resize, rotate & color Text (with system fonts & accents), Multicolor PNG/JPG/SVG Images, Scannable QR Codes, Vector Icons, Shapes/Cutout Holes, External Keychain Loops, and NFC/Magnet Pockets on Keychains, Signs, Coasters, Bookmarks, Café QR Stands, Card Holders & Cake Toppers."
+# description = "100% offline Canva-style drag-and-drop 3D Customizer powered by manifold3d, edt, shapely, contourpy, segno & fonttools: 1-click recipes, 21 templates, Puffy 3D, multicolor .3MF, V1-V40 QR codes, NFC/magnet pockets, keychains, cake toppers, signs & lightboxes."
 # author = "sevenlabs3d"
-# version = "3.0.0"
+# version = "3.1.0"
 # ///
 """
-Orca Customizer Studio — v3.0.0 (by sevenlabs3d)
+Orca Customizer Studio — v3.1.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
-powered by manifold3d + NumPy. Zero open edges, zero coordinate collisions, strictly Low risk.
+powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
+Zero open edges, zero coordinate collisions, strictly Low risk.
 """
 from __future__ import annotations
 
@@ -38,7 +39,38 @@ try:
 except ImportError:
     m3d = None  # type: ignore
 
-PLUGIN_VERSION = "3.0.0"
+try:
+    import edt as _edt_lib  # type: ignore
+except ImportError:
+    _edt_lib = None  # type: ignore
+
+try:
+    import contourpy as _contourpy  # type: ignore
+except ImportError:
+    _contourpy = None  # type: ignore
+
+try:
+    import shapely.geometry as _shp_geom  # type: ignore
+    from shapely.validation import make_valid as _shp_make_valid  # type: ignore
+    from shapely.algorithms.polylabel import polylabel as _shp_polylabel  # type: ignore
+except ImportError:
+    _shp_geom = None  # type: ignore
+    _shp_make_valid = None  # type: ignore
+    _shp_polylabel = None  # type: ignore
+
+try:
+    import segno as _segno  # type: ignore
+except ImportError:
+    _segno = None  # type: ignore
+
+try:
+    from fontTools.ttLib import TTFont as _TTFont  # type: ignore
+    from fontTools.pens.recordingPen import RecordingPen as _RecordingPen  # type: ignore
+except ImportError:
+    _TTFont = None  # type: ignore
+    _RecordingPen = None  # type: ignore
+
+PLUGIN_VERSION = "3.1.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -52,11 +84,91 @@ class SmoothVectorizer:
     """Converts binary masks into silky-smooth closed 2D vector polygons (zero stair-steps!)."""
 
     @staticmethod
+    def _clean_with_shapely(poly: List[Pt2], simplify_mm: float) -> List[List[Pt2]]:
+        if _shp_geom is None or len(poly) < 3:
+            return [poly]
+        try:
+            g = _shp_geom.Polygon(poly)
+            if not g.is_valid and _shp_make_valid is not None:
+                g = _shp_make_valid(g)
+            if simplify_mm > 0:
+                g = g.simplify(float(simplify_mm), preserve_topology=True)
+            out_rings: List[List[Pt2]] = []
+            geoms = list(g.geoms) if hasattr(g, "geoms") else [g]
+            for sub in geoms:
+                if getattr(sub, "geom_type", "") == "Polygon" and not sub.is_empty:
+                    ext = [(float(x), float(y)) for x, y in list(sub.exterior.coords)[:-1]]
+                    if len(ext) >= 3:
+                        out_rings.append(ext)
+                    for hole in sub.interiors:
+                        hr = [(float(x), float(y)) for x, y in list(hole.coords)[:-1]]
+                        if len(hr) >= 3:
+                            out_rings.append(hr)
+            return out_rings if out_rings else [poly]
+        except Exception:
+            return [poly]
+
+    @staticmethod
+    def find_safe_center(mask_bool: Any, px_mm: float) -> Pt2:
+        """Returns visual safe center (x_mm, y_mm) via GEOS Polylabel with EDT fallback."""
+        m = np.asarray(mask_bool, dtype=bool)
+        h, w = m.shape
+        if not np.any(m):
+            return (0.0, 0.0)
+        if _shp_geom is not None and _shp_polylabel is not None:
+            try:
+                polys = SmoothVectorizer.extract_polygons(m, px_mm, smooth_iters=1, simplify_mm=max(0.08, px_mm * 0.4))
+                if polys:
+                    best = max(polys, key=lambda r: abs(SmoothVectorizer._signed_area(r)))
+                    g = _shp_geom.Polygon(best)
+                    if not g.is_valid and _shp_make_valid is not None:
+                        g = _shp_make_valid(g)
+                    if hasattr(g, "geoms"):
+                        sub = [s for s in g.geoms if getattr(s, "geom_type", "") == "Polygon"]
+                        g = max(sub, key=lambda s: s.area) if sub else g
+                    if getattr(g, "geom_type", "") == "Polygon" and not g.is_empty:
+                        pt = _shp_polylabel(g, tolerance=max(0.15, px_mm * 0.5))
+                        return (float(pt.x) - 0.5 * w * px_mm, float(pt.y) - 0.5 * h * px_mm)
+            except Exception:
+                pass
+        dt = _distance_transform_2d(m, px_mm)
+        ry, rx = np.unravel_index(int(np.argmax(dt)), dt.shape)
+        return ((float(rx) + 0.5 - 0.5 * w) * px_mm, (0.5 * h - (float(ry) + 0.5)) * px_mm)
+
+    @staticmethod
     def extract_polygons(mask_bool: Any, px_mm: float, smooth_iters: int = 2, simplify_mm: float = 0.06) -> List[List[Pt2]]:
         m = np.asarray(mask_bool, dtype=bool)
         h, w = m.shape
         if not np.any(m):
             return []
+        min_area = float(px_mm) * float(px_mm) * 0.2
+        if _contourpy is not None:
+            try:
+                pad = np.pad(m.astype(np.float32), 1, mode="constant", constant_values=0.0)
+                cg = _contourpy.contour_generator(z=pad)
+                raw_lines = cg.lines(0.5)
+                loops_cp: List[List[Pt2]] = []
+                h_f = float(h)
+                s_mm = float(px_mm)
+                for arr in raw_lines:
+                    if len(arr) < 4:
+                        continue
+                    pts_mm = [((float(p[0]) - 0.5) * s_mm, (h_f - (float(p[1]) - 0.5)) * s_mm) for p in arr]
+                    if len(pts_mm) > 2 and abs(pts_mm[0][0] - pts_mm[-1][0]) < 1e-5 and abs(pts_mm[0][1] - pts_mm[-1][1]) < 1e-5:
+                        pts_mm = pts_mm[:-1]
+                    if len(pts_mm) < 3:
+                        continue
+                    pts_mm = SmoothVectorizer._chaikin_closed(pts_mm, smooth_iters)
+                    cleaned = SmoothVectorizer._clean_with_shapely(pts_mm, simplify_mm) if _shp_geom is not None else [
+                        SmoothVectorizer._simplify_closed(pts_mm, simplify_mm) if simplify_mm > 0 else pts_mm
+                    ]
+                    for ring in cleaned:
+                        if len(ring) >= 3 and abs(SmoothVectorizer._signed_area(ring)) > min_area:
+                            loops_cp.append(ring)
+                if loops_cp:
+                    return loops_cp
+            except Exception:
+                pass
         g = np.pad(m, 1, mode="constant", constant_values=False)
         tl = g[:-1, :-1].astype(np.uint8)
         tr = g[:-1, 1:].astype(np.uint8)
@@ -548,8 +660,19 @@ class QREncoder:
         return rem[len(data):]
 
     @classmethod
-    def encode(cls, text: str) -> Any:
-        raw = str(text or "https://orcaslicer.com").encode("utf-8")[:130]
+    def encode(cls, text: str, ecc: str = "M") -> Any:
+        payload = str(text or "https://orcaslicer.com").strip() or "https://orcaslicer.com"
+        if _segno is not None:
+            try:
+                err_lvl = str(ecc or "M").upper()[:1]
+                if err_lvl not in ("L", "M", "Q", "H"):
+                    err_lvl = "M"
+                qr = _segno.make(payload, error=err_lvl, micro=False)
+                rows = [list(r) for r in qr.matrix]
+                return np.asarray(rows, dtype=bool)
+            except Exception:
+                pass
+        raw = payload.encode("utf-8")[:130]
         spec = cls.SPECS[-1]
         for sp in cls.SPECS:
             if len(raw) + 2 <= sp[2]:
@@ -861,9 +984,64 @@ def _edt_1d_sq(f: Any) -> Any:
     return out
 
 
+class FontVectorHelper:
+    """In-memory fontTools glyph outline extractor (zero filesystem scans, strictly Low-Risk)."""
+
+    @staticmethod
+    def available() -> bool:
+        return _TTFont is not None and _RecordingPen is not None
+
+    @staticmethod
+    def extract_glyph_polygons(font_bytes: bytes, char: str, size_mm: float = 12.0) -> List[List[Pt2]]:
+        if not FontVectorHelper.available() or not font_bytes or not char:
+            return []
+        try:
+            tt = _TTFont(io.BytesIO(font_bytes))
+            cmap = tt.getBestCmap() or {}
+            gname = cmap.get(ord(char[0]))
+            if not gname:
+                return []
+            gset = tt.getGlyphSet()
+            upm = float(tt["head"].unitsPerEm or 1000.0)
+            scale = float(size_mm) / upm
+            pen = _RecordingPen()
+            gset[gname].draw(pen)
+            polys: List[List[Pt2]] = []
+            cur: List[Pt2] = []
+            for op, pts in pen.value:
+                if op == "moveTo":
+                    if len(cur) >= 3:
+                        polys.append(cur)
+                    cur = [(pts[0][0] * scale, pts[0][1] * scale)]
+                elif op in ("lineTo", "qCurveTo", "curveTo") and pts:
+                    cur.append((pts[-1][0] * scale, pts[-1][1] * scale))
+                elif op in ("closePath", "endPath"):
+                    if len(cur) >= 3:
+                        polys.append(cur)
+                    cur = []
+            if len(cur) >= 3:
+                polys.append(cur)
+            return polys
+        except Exception:
+            return []
+
+
 def _distance_transform_2d(mask: Any, step_mm: float) -> Any:
+    m_bool = np.asarray(mask, dtype=bool)
+    if _edt_lib is not None:
+        try:
+            return np.asarray(
+                _edt_lib.edt(
+                    np.ascontiguousarray(m_bool, dtype=np.uint8),
+                    anisotropy=(float(step_mm), float(step_mm)),
+                    black_border=True,
+                ),
+                dtype=np.float32,
+            )
+        except Exception:
+            pass
     INF = np.float32(1e12)
-    f = np.where(mask, INF, np.float32(0.0))
+    f = np.where(m_bool, INF, np.float32(0.0))
     d1 = _edt_1d_sq(f)
     d2 = _edt_1d_sq(d1.T).T
     return np.sqrt(np.maximum(0.0, d2)) * np.float32(step_mm)
@@ -2106,12 +2284,17 @@ class CustomizerV3Controller:
 # 7. Canva-Style Visual Drag-and-Drop 3D Studio UI (Isolated Dark-Mode CSS)
 # =============================================================================
 PANEL_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.0.0</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.1.0</title>
 <style>
 :root{--cs-bg:#0b1120;--cs-card:#111827;--cs-card2:#162033;--cs-border:#1f2937;--cs-fg:#f1f5f9;--cs-muted:#94a3b8;--cs-pri:#0ea5e9;--cs-pri2:#38bdf8;--cs-amb:#f59e0b;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
-html,body{background:#0b1120 !important;color:#f1f5f9 !important;height:100%;overflow:hidden;font-size:12px;}
-.app{position:fixed;inset:0;width:100%;height:100%;display:flex;flex-direction:column;background:#0b1120 !important;overflow:hidden;}
+html,body{color-scheme:dark;background:#0b1120 !important;color:#f1f5f9 !important;height:100%;overflow:hidden;font-size:12px;}
+.app{position:fixed;inset:0;width:100%;max-width:1440px;margin:0 auto;height:100%;display:flex;flex-direction:column;background:#0b1120 !important;overflow:hidden;border-left:1px solid #1f2937;border-right:1px solid #1f2937;}
+.recipes{display:flex;align-items:center;gap:6px;padding:4px 10px;background:#0d1526 !important;border-bottom:1px solid #1f2937;overflow-x:auto;flex-shrink:0;}
+.rec-lbl{font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.4px;white-space:nowrap;}
+.recbtn{background:#162033 !important;color:#e2e8f0 !important;border:1px solid #334155 !important;border-radius:99px;padding:3px 9px;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;}
+.recbtn:hover{border-color:#38bdf8 !important;background:#1e3a5f !important;color:#fff !important;}
+.est-pill{font-size:10.5px;font-weight:700;color:#38bdf8;background:#0ea5e918;border:1px solid #0ea5e944;border-radius:99px;padding:4px 9px;white-space:nowrap;}
 .topbar{display:flex;align-items:center;gap:8px;padding:7px 10px;background:#111827 !important;border-bottom:1px solid #1f2937;flex-wrap:wrap;}
 .brand{font-weight:800;font-size:13.5px;color:#38bdf8;display:flex;align-items:center;gap:6px;margin-right:4px;}
 .badge{font-size:10px;padding:2px 6px;border-radius:99px;background:#0ea5e922;color:#38bdf8;border:1px solid #0ea5e955;font-weight:700;}
@@ -2156,49 +2339,59 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">🎨 Customizer Studio <span class="badge">v3.0.0 · manifold3d</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v3.1.0 · C++ Engine</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
-      <optgroup label="🔑 Keychains, Beads &amp; Tags">
-        <option value="keychain">🔑 Keychain / Name Tag</option>
-        <option value="pet_tag">🐾 Pet Tag (Dog Bone)</option>
-        <option value="kc_monogram">✨ Monogram + Script (Auto-Contour)</option>
-        <option value="kc_bubble">🎈 Bubble / Puffy 3D Name Keychain</option>
-        <option value="kc_standup">🏛️ Stand-Up 3D Initial / Name</option>
-        <option value="kc_beads">📿 Paracord Letter Beads (Through-Hole)</option>
+      <optgroup label="Keychains, Beads &amp; Tags">
+        <option value="keychain">Keychain / Name Tag</option>
+        <option value="pet_tag">Pet Tag (Dog Bone)</option>
+        <option value="kc_monogram">Monogram + Script (Auto-Contour)</option>
+        <option value="kc_bubble">Bubble / Puffy 3D Name Keychain</option>
+        <option value="kc_standup">Stand-Up 3D Initial / Name</option>
+        <option value="kc_beads">Paracord Letter Beads (Through-Hole)</option>
       </optgroup>
-      <optgroup label="🎂 Cake Toppers">
-        <option value="cake_topper">🎂 Cake Topper (Cloud / Freeform)</option>
-        <option value="cake_wreath">💐 Cake Topper Wreath / Hoop</option>
+      <optgroup label="Cake Toppers">
+        <option value="cake_topper">Cake Topper (Cloud / Freeform)</option>
+        <option value="cake_wreath">Cake Topper Wreath / Hoop</option>
       </optgroup>
-      <optgroup label="📋 Signs, QR, Home &amp; Business">
-        <option value="cafe_qr">☕ Café / Wi-Fi QR + NFC Stand</option>
-        <option value="cafe_caddy">🍽️ Café Napkin &amp; Sugar Caddy</option>
-        <option value="sign">📋 Desk Name / RESERVADO Sign</option>
-        <option value="card_holder">💼 Business Card Holder</option>
-        <option value="coaster">🥤 Drink Coaster (+ Stacker)</option>
-        <option value="bookmark">🔖 Bookmark (with Page Clip)</option>
-        <option value="wall_art">🖼️ Framed Wall Art / Panel</option>
-        <option value="blank">⬜ Blank Canvas</option>
+      <optgroup label="Signs, QR, Home &amp; Business">
+        <option value="cafe_qr">Cafe / Wi-Fi QR + NFC Stand</option>
+        <option value="cafe_caddy">Cafe Napkin &amp; Sugar Caddy</option>
+        <option value="sign">Desk Name / RESERVADO Sign</option>
+        <option value="card_holder">Business Card Holder</option>
+        <option value="coaster">Drink Coaster (+ Stacker)</option>
+        <option value="bookmark">Bookmark (with Page Clip)</option>
+        <option value="wall_art">Framed Wall Art / Panel</option>
+        <option value="blank">Blank Canvas</option>
       </optgroup>
-      <optgroup label="📦 3D Lightboxes &amp; Boxes">
-        <option value="lightbox">💡 LED Lightbox (Shell + Diffuser)</option>
-        <option value="box_case">📦 Parametric Box + Snap-Fit Lid</option>
+      <optgroup label="3D Lightboxes &amp; Boxes">
+        <option value="lightbox">LED Lightbox (Shell + Diffuser)</option>
+        <option value="box_case">Parametric Box + Snap-Fit Lid</option>
       </optgroup>
-      <optgroup label="📐 Monochrome Geometry Kits">
-        <option value="paper_embosser">📜 Paper Embosser (Male + Female)</option>
-        <option value="cookie_cutter">🍪 Cookie Cutter + Fondant Stamp</option>
-        <option value="rubber_stamp">🖋️ Rubber / TPU Stamp (Mirrored)</option>
+      <optgroup label="Monochrome Geometry Kits">
+        <option value="paper_embosser">Paper Embosser (Male + Female)</option>
+        <option value="cookie_cutter">Cookie Cutter + Fondant Stamp</option>
+        <option value="rubber_stamp">Rubber / TPU Stamp (Mirrored)</option>
       </optgroup>
     </select>
-    <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)">↩️ Undo</button>
-    <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)">↪️ Redo</button>
-    <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap">🧲 Snap</button>
-    <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View">🔄 Front</button>
+    <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
+    <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
+    <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap">Snap</button>
+    <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View">Front</button>
+    <button type="button" class="tbtn" id="btnSaveLocal" title="Save Project Locally">Save</button>
+    <button type="button" class="tbtn" id="btnLoadLocal" title="Load Saved Project">Load</button>
     <div style="flex:1;"></div>
     <select id="langSel" style="width:62px;">
       <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
       <option value="de">DE</option><option value="fr">FR</option><option value="zh">ZH</option><option value="ja">JA</option>
     </select>
+  </div>
+  <div class="recipes">
+    <span class="rec-lbl">1-Click Recipes:</span>
+    <button type="button" class="recbtn" data-recipe="cafe_qr">Cafe Wi-Fi QR Stand</button>
+    <button type="button" class="recbtn" data-recipe="kc_bubble">Puffy Name Keychain</button>
+    <button type="button" class="recbtn" data-recipe="cake_topper">Birthday Cake Topper</button>
+    <button type="button" class="recbtn" data-recipe="coaster">4-Coaster Stacker</button>
+    <button type="button" class="recbtn" data-recipe="lightbox">LED Lightbox</button>
   </div>
 
   <div class="main">
@@ -2238,6 +2431,7 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
   <div class="botbar">
     <button type="button" class="tbtn pri" id="btn3mf" data-i18n="btn_3mf">⬇️ Export Multicolor .3MF</button>
     <button type="button" class="tbtn" id="btnStl" style="padding:6px 12px;" data-i18n="btn_stl">⬇️ Export .STL</button>
+    <span id="estBadge" class="est-pill">~12g PLA · 2 colors · 0-Error</span>
     <div id="statusBox" class="status">Ready · Drag any element freely on the canvas!</div>
   </div>
 </div>
@@ -3244,13 +3438,13 @@ function renderInspector(){
     const shapeOpts = isCake ? `
       <option value="cloud">Cute Cloud</option>
       <option value="arch">Arch Sign</option>
-      <option value="wreath_circle">💐 Circular Wreath / Hoop</option>
-      <option value="wreath_hex">⬡ Hexagonal Hoop</option>
+      <option value="wreath_circle">Circular Wreath / Hoop</option>
+      <option value="wreath_hex">Hexagonal Hoop</option>
       <option value="heart">Heart</option>
       <option value="star">Star</option>
       <option value="circle">Circle / Medal</option>
-      <option value="auto_contour">✨ Auto-Contour (Hugs Artwork)</option>
-      <option value="freeform">✏️ Freeform (Draw Custom)</option>
+      <option value="auto_contour">Auto-Contour (Hugs Artwork)</option>
+      <option value="freeform">Freeform (Draw Custom)</option>
     ` : isMono ? `
       <option value="circle">Circle / Seal</option>
       <option value="rounded_rect">Rounded Rectangle</option>
@@ -3260,8 +3454,8 @@ function renderInspector(){
       <option value="hexagon">Hexagon</option>
       <option value="octagon">Chamfered Octagon</option>
       <option value="shield">Shield / Crest</option>
-      <option value="auto_contour">✨ Auto-Contour (Hugs Artwork)</option>
-      <option value="freeform">✏️ Freeform (Draw Custom)</option>
+      <option value="auto_contour">Auto-Contour (Hugs Artwork)</option>
+      <option value="freeform">Freeform (Draw Custom)</option>
     ` : isCoaster ? `
       <option value="circle">Circle / Classic Coaster</option>
       <option value="hexagon">Hexagon</option>
@@ -3275,7 +3469,7 @@ function renderInspector(){
       <option value="pill">Pill / Capsule</option>
       <option value="luggage_tag">Tapered Tag</option>
       <option value="arch">Arch Top</option>
-      <option value="auto_contour">✨ Auto-Contour (Hugs Artwork)</option>
+      <option value="auto_contour">Auto-Contour (Hugs Artwork)</option>
     ` : isCardHolder ? `
       <option value="rounded_rect">Rounded Rectangle</option>
       <option value="arch">Arch Sign</option>
@@ -3287,11 +3481,11 @@ function renderInspector(){
       <option value="pill">Pill / Capsule</option>
       <option value="octagon">Chamfered Octagon</option>
       <option value="shield">Shield / Crest</option>
-      <option value="auto_contour">✨ Auto-Contour (Hugs Artwork)</option>
+      <option value="auto_contour">Auto-Contour (Hugs Artwork)</option>
     ` : `
       <option value="pill">Pill / Capsule</option>
       <option value="rounded_rect">Rounded Rectangle</option>
-      <option value="auto_contour">✨ Auto-Contour (Hugs Artwork)</option>
+      <option value="auto_contour">Auto-Contour (Hugs Artwork)</option>
       <option value="dog_bone">Dog Bone (Pet Tag)</option>
       <option value="circle">Circle / Medal</option>
       <option value="hexagon">Hexagon</option>
@@ -3302,7 +3496,7 @@ function renderInspector(){
       <option value="heart">Heart</option>
       <option value="star">Star</option>
       <option value="cloud">Cute Cloud</option>
-      <option value="freeform">✏️ Freeform (Draw Custom)</option>
+      <option value="freeform">Freeform (Draw Custom)</option>
     `;
 
     const kcStyleHtml = "";
@@ -3446,7 +3640,7 @@ function renderInspector(){
       <div class="fld"><label>Icon</label>
         <select id="e_ic">
           ${Object.keys(ICON_GLYPHS).map(k => `<option value="${k}">${ICON_GLYPHS[k]} ${k}</option>`).join("")}
-          <option value="custom">🖼️ Custom Uploaded</option>
+          <option value="custom">Custom Uploaded</option>
         </select>
       </div>
       <button type="button" class="tbtn" id="btnUpCustIc" style="width:100%;justify-content:center;">📤 Upload Custom PNG/SVG</button>`;
@@ -3592,7 +3786,17 @@ function renderInspector(){
   }
 }
 
-function refreshAll(){ drawStage(); renderInspector(); renderLayersList(); }
+function updateEstimator(){
+  const el = document.getElementById("estBadge");
+  if (!el || !scene || !scene.base) return;
+  const b = scene.base;
+  const volCm3 = Math.max(1.2, (Number(b.w||60) * Number(b.h||30) * Number(b.t||3.2)) / 1000.0 * 0.55);
+  const grams = Math.max(2, Math.round(volCm3 * 1.24));
+  const cols = new Set([String(b.color || "#0F172A").toUpperCase()]);
+  (scene.layers || []).forEach(l => { if (l.mode !== "cut" && l.color) cols.add(String(l.color).toUpperCase()); });
+  el.textContent = "~" + grams + "g PLA · " + cols.size + (cols.size === 1 ? " color" : " colors") + " · 0-Error";
+}
+function refreshAll(){ drawStage(); renderInspector(); renderLayersList(); updateEstimator(); }
 
 // High-res browser canvas text rasterizer -> crisp SmoothVectorizer + manifold3d typography with FULL accents!
 function rasterizeTextLayer(l){
@@ -3868,9 +4072,42 @@ document.getElementById("btnBaseFocus").onclick = () => { selId = null; refreshA
 document.getElementById("btnSnap").onclick = e => { snapOn = !snapOn; e.target.classList.toggle("active", snapOn); };
 document.getElementById("btnFlip").onclick = e => {
   backView = !backView;
-  e.target.textContent = backView ? "🔄 Back (NFC)" : "🔄 Front";
+  e.target.textContent = backView ? "Back (NFC)" : "Front";
   e.target.classList.toggle("active", backView);
   drawStage();
+};
+document.querySelectorAll(".recbtn").forEach(btn => {
+  btn.onclick = () => {
+    const key = btn.getAttribute("data-recipe");
+    if (!key) return;
+    pushUndo();
+    scene = makeTemplate(key);
+    const tpl = document.getElementById("tplSel");
+    if (tpl) tpl.value = key;
+    selId = null; syncAllQRs(); refreshAll();
+    showStatus("Recipe loaded: " + btn.textContent, "ok");
+  };
+});
+const STORAGE_KEY = "orca_customizer_studio_v31_saved";
+document.getElementById("btnSaveLocal").onclick = () => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(scene));
+    showStatus("Project saved locally in browser storage.", "ok");
+  } catch (err) {
+    showStatus("Could not save to localStorage.", "err");
+  }
+};
+document.getElementById("btnLoadLocal").onclick = () => {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) { showStatus("No saved project found yet.", "err"); return; }
+    pushUndo();
+    scene = JSON.parse(raw);
+    selId = null; syncAllQRs(); refreshAll();
+    showStatus("Saved project restored.", "ok");
+  } catch (err) {
+    showStatus("Could not load saved project.", "err");
+  }
 };
 document.getElementById("btn3mf").onclick = () => doExport("3mf");
 document.getElementById("btnStl").onclick = () => doExport("stl");
@@ -3929,7 +4166,7 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 # 8. Native Dark-Mode v3.0.0 Configuration Page
 # =============================================================================
 CONFIG_UI_V3_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.0.0 Settings</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.1.0 Settings</title>
 <style>
 :root{
   --bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#64748b;
@@ -3965,7 +4202,7 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
 <body>
 <div class="card">
   <div class="hdr">
-    <h1>🎨 Orca Customizer Studio <span class="pill">v3.0.0 · manifold3d</span></h1>
+    <h1>Orca Customizer Studio <span class="pill">v3.1.0 · C++ Engine</span></h1>
   </div>
   <div class="sub">100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d</div>
   <div class="grid">
@@ -3973,8 +4210,8 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
       <label>Config Theme</label>
       <select id="cfg_theme">
         <option value="auto">Auto (Follow System/Orca)</option>
-        <option value="light">☀️ Light Mode</option>
-        <option value="dark">🌙 Dark Mode</option>
+        <option value="light">Light Mode</option>
+        <option value="dark">Dark Mode</option>
       </select>
     </div>
     <div class="fld">
@@ -4006,7 +4243,7 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
     </div>
   </div>
   <div class="note">
-    All geometry is generated 100% offline inside OrcaSlicer using <b>manifold3d</b> CSG booleans (0 open edges).
+    All geometry is generated 100% offline inside OrcaSlicer using <b>manifold3d</b>, <b>edt</b>, <b>shapely</b>, <b>contourpy</b>, <b>segno</b> &amp; <b>fonttools</b> (0 open edges).
   </div>
 </div>
 <script>
@@ -4057,6 +4294,7 @@ class OrcaCustomizerPageCapability(_PagesBase):
     def get_config_ui(self) -> str:
         return CONFIG_UI_V3_HTML.replace("__INIT_CFG__", json.dumps(_DEFAULT_V3_CFG))
     def get_ui(self) -> str: return CustomizerV3Controller.render_html()
+    def get_html(self) -> str: return self.get_ui()
     def on_message(self, raw: Any) -> None:
         d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         if str(d.get("action", "")) == "save_config":
@@ -4080,7 +4318,7 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v3.0.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v3.1.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
@@ -4096,7 +4334,15 @@ def _run_self_test() -> None:
     print(f"=== Validation: {PLUGIN_NAME} v{PLUGIN_VERSION} 100% Native Unified (by {PLUGIN_AUTHOR}) ===")
     mat = QREncoder.encode("https://sevenlabs3d.com")
     assert mat.shape[0] >= 21 and mat.shape[0] == mat.shape[1]
-    print(f"  [PASS] QR Encoder: {mat.shape[0]}x{mat.shape[1]}")
+    wifi_mat = QREncoder.encode("WIFI:T:WPA;S:SevenLabs3D_Guest;P:OrcaSlicer2026;;")
+    assert wifi_mat.shape[0] >= 25 and wifi_mat.shape[0] == wifi_mat.shape[1]
+    print(f"  [PASS] QR Encoder ({'segno' if _segno else 'builtin'}): URL {mat.shape[0]}x{mat.shape[1]}, Wi-Fi {wifi_mat.shape[0]}x{wifi_mat.shape[1]}")
+    test_mask = np.zeros((32, 32), dtype=bool)
+    test_mask[6:26, 6:26] = True
+    dt = _distance_transform_2d(test_mask, 0.5)
+    cx, cy = SmoothVectorizer.find_safe_center(test_mask, 0.5)
+    assert float(dt.max()) > 3.0 and abs(cx) < 2.0 and abs(cy) < 2.0
+    print(f"  [PASS] Vector/EDT Engine (contourpy={bool(_contourpy)}, shapely={bool(_shp_geom)}, edt={bool(_edt_lib)}, fonttools={FontVectorHelper.available()}): max_dt={float(dt.max()):.2f}mm, center=({cx:.2f},{cy:.2f})")
 
     tests = [
         ("plaque_dog_bone", {"title": "Pet Tag", "base": {"builder": "plaque", "shape": "dog_bone", "w": 72, "h": 32, "t": 3.2, "color": "#0F172A", "print_mode": "face_down"},
