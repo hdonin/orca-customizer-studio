@@ -1,0 +1,52 @@
+name: Publish Orca Customizer Studio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  validate-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install test dependencies
+        run: pip install numpy shapely contourpy fonttools segno rectpack
+      - name: CI Guards (Size, Syntax, Low-Risk, JS Check, 16 Self-Tests)
+        run: |
+          python3 - << 'PY'
+          import os, re, subprocess, tempfile, py_compile
+          p = "orca_customizer_studio_any.py"
+          assert os.path.getsize(p) < 990 * 1024, "Exceeds 990 KB"
+          py_compile.compile(p, doraise=True)
+          src = open(p, encoding="utf-8").read()
+          assert 'PLUGIN_NAME = "Orca Customizer Studio"' in src
+          for tok in ["subprocess", "os.system", "eval(", "exec(", "urllib", "requests", "http.client", "socket", "ctypes", "shutil", "pathlib"]:
+              assert tok not in src, f"Forbidden: {tok}"
+          assert len(re.findall(r'(?<![a-zA-Z0-9_\.])open\s*\(', src)) == 0
+          for i, sc in enumerate(re.findall(r'<script>(.*?)</script>', src, re.DOTALL)):
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                  tf.write(sc.replace("__INIT_LANG__", "en").replace("__INIT_CFG__", "{}"))
+                  tp = tf.name
+              r = subprocess.run(["node", "--check", tp], capture_output=True, text=True)
+              os.unlink(tp)
+              assert r.returncode == 0, r.stderr
+          PY
+          python3 orca_customizer_studio_any.py
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: orca_customizer_studio_any.py
+          generate_release_notes: true
