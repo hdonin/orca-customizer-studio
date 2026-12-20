@@ -1,23 +1,39 @@
-# Orca Customizer Studio v3.5.0
+# Orca Customizer Studio (v4.0.0)
 
-**100% Offline Visual Drag-and-Drop 3D Studio for OrcaSlicer 2.5+** by [@sevenlabs3d](https://cloud.orcaslicer.com/).
+**100% Offline, Native 3D-First Product & Customizer Ecosystem inside OrcaSlicer 2.5+** — by **SevenLabs 3D** (`@sevenlabs3d`).
 
-Design, preview in real 3D, and export watertight multicolor `.3MF` & `.STL` models (`0 open edges`) directly inside OrcaSlicer — zero cloud, zero popups, strictly Low-Risk.
+Design, customize, and export **watertight multicolor `.3MF` and `.STL`** files directly inside OrcaSlicer with **0 open edges**, **zero cloud uploads**, **zero runtime file-open popups**, and a strictly **Low-Risk** single-file architecture (`~386 KiB`).
 
-## What's New in v3.5.0 (3D Pro Studio & User Autonomy)
-- **Interactive Real 3D Viewport (`2D Editor` ↔ `3D Preview`)**: Shaded 3D orbit canvas with real AMS filament colors, camera presets (`Orbit`, `Top`, `Front`, `Bottom PEI`), `Z = 0` PEI grid, and an **Explode Z** slider to inspect stacked layers and internal pockets.
-- **Custom `.TTF` / `.OTF` Font Upload**: Drag or upload any font file, preview live in 2D via `FontFace`, and extrude crisp 3D vector geometry via `fonttools` (including in Batch mode).
-- **Visual Batch Generator (`rectpack` Auto-Nest)**: Paste 1–30 lines (`Name` or `Name | QR_URL`), preview the live build-plate layout with customizable Bed W/H & Spacing, and export each item as an **independent multicolor assembly** with safe 10 mm plate margins and optional **Raised 3D Letters on Top**.
-- **Geometry & Hardware Autonomy**:
-  - 1-click **Sticker Outline** (`auto_contour`) + stepped **Base Bevel (`0.0–1.5 mm`)**.
-  - Draggable **`+ Hole`** (through-hole or blind recess + optional `Eyelet Rim Ø`) and custom **`NFC / Mag`** (`Ø`, `Depth`, `Sealed Cavity`) with real-time `< 1.8 mm` edge-clearance alerts.
-  - **Paracord Charm Beads**: Adding any Image, Icon, QR, or Shape to Paracord Beads automatically creates a matching Ø4.5 mm through-hole Charm Bead, with full Unicode/accented letter support (`ÁÉÍÓÚÃÕÂÊÔÇÑÜ`).
-- **Portable Projects**: Multi-project named gallery in `localStorage` + `.JSON` Export/Import.
+## What's New in v4.0.0
 
-## Architecture & Libraries
-- **Single-file PEP 723 Plugin** (`286.6 KB`, strictly Low-Risk, `0` `"open"` popups).
-- Powered by `numpy`, `manifold3d`, `edt`, `shapely`, `contourpy`, `segno`, `fonttools`, and `rectpack`.
-- Validated with 16 automated native geometry & serialization tests (`0 open edges`).
+- **Native 3D-First WebGL2 Viewport**: Real-time shaded 3D editing (`3/4 View`, `Top`, `Front`, `Bottom PEI`, `Explode Z`, `Spin Gears`, `Flip ±45°`) across all **26 templates**.
+- **Direct 3D Manipulation**: Click to select, drag to move, resize corners, rotate via top handle, magnetic center snap, and arrow-key nudge (`0.5 mm` / `2 mm`) directly on the 3D model—with automatic real-time mesh updates.
+- **5 New Parametric 3D Builders**:
+  1. **Spinning Gear Name Keychain (45° V-Groove PIP)** — up to 14 letters, customizable teeth, module & clearance.
+  2. **Flexi Articulated Name Keychain (PIP)** — up to 16 articulated print-in-place links.
+  3. **Dual Name Illusion (Flip Ambigram)** — 45° two-word optical illusion sign with zero floating fragments.
+  4. **Layered Shape Keychains** — Flower, Paw, Sports Jersey, Heart, and Star multi-tier builders.
+  5. **Music / Wi-Fi QR Player Plaque** — Switch between Music Player (timeline slider, Play/Pause/None, Prev/Next) and Wi-Fi Sign (auto-encoded `WIFI:` QR, player hidden).
+- **Bit-Exact Scannable 3D QR Codes**: ISO/IEC 18004 run-merged extrusion with full 4-module Quiet Zone.
+- **Persistent Custom `.TTF` / `.OTF` Font Library**: Install once, use across all 26 modules until removed (`fonttools` native vector extrusion).
+- **Smart Contextual Sidebar**: Automatically enables only elements compatible with the active 3D module.
+- **60-Item Visual Batch `.3MF` (`rectpack`)**: Auto-nest personalized sets with independent multicolor assemblies and 1-nozzle filament swap layer guides (`0.20 mm`).
+
+## Included 26 Templates
+
+| Category | Templates |
+|---|---|
+| **Parametric 3D Keychains** | Spinning Gear (45° V-Groove PIP), Flexi Articulated Name (PIP), Layered Flower / Paw / Jersey / Heart, Bubble Puffy 3D, Paracord Letter Beads |
+| **Signs, Plaques & Illusion** | Dual Name Illusion (Flip Ambigram), Music / Wi-Fi QR Player Plaque, Café Wi-Fi QR Stand, Desk Name Sign, LED Lightbox + Diffuser, Door Hanger |
+| **Events, Kitchen & Crafts** | Cake Topper (Cloud / Freeform + Fused Stakes), Cake Topper Wreath / Hoop, Cookie Cutter + Fondant Stamp, Paper Embosser (Male + Female Dies), Rubber / TPU Stamp |
+| **Functional & Everyday** | Parametric Box + Snap-Fit Lid, Café Napkin & Sugar Caddy, Luggage Tag, Pet Dog Bone Tag, Coaster + Stacker Holder, Bookmark Page Clip, NFC / Magnet Tap Tag |
+
+## Security & Architecture
+
+- **100% Offline & Single-File (`386 KiB`)**: Well under the `990 KiB` Low-Risk scanner threshold.
+- **Zero Forbidden APIs / Zero `"open"` Audit Popups**: Pure in-memory geometry using `numpy`, `manifold3d`, `edt`, `shapely`, `contourpy`, `segno`, `fonttools`, `rectpack`, `orjson`, and `lxml`.
+- **Verified Quality**: `22/22` automated self-tests pass with **0 open edges** across every builder and batch assembly.
 
 ## License
-MIT License — Copyright (c) 2026 SevenLabs 3D (`@sevenlabs3d`).
+
+MIT License — © SevenLabs 3D (`@sevenlabs3d`).

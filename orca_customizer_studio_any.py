@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools", "rectpack"]
+# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools", "rectpack", "orjson", "lxml"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
-# description = "100% offline Canva-style drag-and-drop 3D Customizer powered by manifold3d, edt, shapely, contourpy, segno & fonttools: 1-click recipes, 21 templates, Puffy 3D, multicolor .3MF, V1-V40 QR codes, NFC/magnet pockets, keychains, cake toppers, signs & lightboxes."
+# description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno, rectpack, orjson & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
 # author = "sevenlabs3d"
-# version = "3.5.0"
+# version = "4.0.0"
 # ///
 """
-Orca Customizer Studio — v3.5.0 (by sevenlabs3d)
+Orca Customizer Studio — v4.0.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -34,6 +34,7 @@ except ImportError:
     orca = None  # type: ignore
 
 import numpy as np
+import numpy.ma as _np_ma  # noqa: F401
 
 try:
     import manifold3d as m3d  # type: ignore
@@ -54,10 +55,18 @@ try:
     import shapely.geometry as _shp_geom  # type: ignore
     from shapely.validation import make_valid as _shp_make_valid  # type: ignore
     from shapely.algorithms.polylabel import polylabel as _shp_polylabel  # type: ignore
+    from shapely.ops import unary_union as _shp_unary_union, triangulate as _shp_triangulate  # type: ignore
+    try:
+        from shapely import constrained_delaunay_triangles as _shp_cdt  # type: ignore
+    except Exception:
+        _shp_cdt = None  # type: ignore
 except ImportError:
     _shp_geom = None  # type: ignore
     _shp_make_valid = None  # type: ignore
     _shp_polylabel = None  # type: ignore
+    _shp_unary_union = None  # type: ignore
+    _shp_triangulate = None  # type: ignore
+    _shp_cdt = None  # type: ignore
 
 try:
     import segno as _segno  # type: ignore
@@ -76,7 +85,36 @@ try:
 except ImportError:
     _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "3.5.0"
+try:
+    import orjson as _orjson  # type: ignore
+except ImportError:
+    _orjson = None  # type: ignore
+
+try:
+    from lxml import etree as _lxml_et  # type: ignore
+except ImportError:
+    _lxml_et = None  # type: ignore
+
+
+def _fast_dumps(obj: Any) -> str:
+    if _orjson is not None:
+        return _orjson.dumps(obj).decode("utf-8")
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def _fast_loads(raw: Any) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        if _orjson is not None:
+            return _orjson.loads(raw)
+        return json.loads(raw.decode("utf-8"))
+    if isinstance(raw, str):
+        if _orjson is not None:
+            return _orjson.loads(raw)
+        return json.loads(raw)
+    return raw
+
+
+PLUGIN_VERSION = "4.0.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -399,6 +437,8 @@ class SmoothVectorizer:
             x = 16.0 * (math.sin(t) ** 3)
             y = 13.0 * math.cos(t) - 5.0 * math.cos(2.0 * t) - 2.0 * math.cos(3.0 * t) - math.cos(4.0 * t)
             pts.append((x * (w / 34.0), (y + 2.0) * (h / 32.0)))
+        if SmoothVectorizer._signed_area(pts) < 0.0:
+            pts.reverse()
         return pts
 
     @staticmethod
@@ -541,7 +581,7 @@ class MeshData:
             sx, sy, sz = float(mx[0] - mn[0]), float(mx[1] - mn[1]), float(mx[2] - mn[2])
             max_dim = max(sx, sy, sz, 1e-3)
             v_out, f_out = v_src, t_src
-            for grid_res in (22, 16, 12):
+            for grid_res in (96, 64, 48):
                 step = max_dim / float(grid_res)
                 q = np.floor((v_src - mn) / step).astype(np.int64)
                 keys = q[:, 0] * 1000000 + q[:, 1] * 1000 + q[:, 2]
@@ -555,7 +595,7 @@ class MeshData:
                 ft_sorted = np.sort(ft, axis=1)
                 _, uniq_idx = np.unique(ft_sorted, axis=0, return_index=True)
                 ft = ft[uniq_idx]
-                if len(ft) <= max_tris * 1.4 or grid_res == 12:
+                if len(ft) <= max_tris * 1.4 or grid_res == 48:
                     counts = np.bincount(inv, minlength=n_u).astype(np.float64)
                     v_avg = np.zeros((n_u, 3), dtype=np.float64)
                     for ci in range(3):
@@ -572,8 +612,8 @@ class MeshData:
     @staticmethod
     def from_manifold(mf: Any) -> "MeshData":
         mesh = mf.to_mesh()
-        v = np.asarray(mesh.vert_properties, dtype=np.float32)[:, :3]
-        t = np.asarray(mesh.tri_verts, dtype=np.int32)
+        v = np.array(mesh.vert_properties, dtype=np.float32, copy=True)[:, :3].copy()
+        t = np.array(mesh.tri_verts, dtype=np.int32, copy=True)
         return MeshData(v, t)
 
     @staticmethod
@@ -1350,6 +1390,1106 @@ def _build_puffy_meshdata(
     used, inv = np.unique(faces.ravel(), return_inverse=True)
     return MeshData(all_verts[used], inv.reshape((-1, 3)).astype(np.int32))
 
+
+# =============================================================================
+# 4B. V4.0.0 Viral Parametric 3D Product Builders (100% Watertight, 0 Open Edges)
+# =============================================================================
+class V4ParametricProductBuilders:
+    """
+    Unified parametric 3D product generators for Orca Customizer Studio v4.0.0:
+      - spinning_gear: Involute meshing gears on 45-deg V-groove Print-in-Place spindles
+      - flexi_name: Articulated Print-in-Place barrel-hinge name keychain
+      - dual_illusion: Standing 3D Dual-Name Ambigram (+/-45 deg CSG intersection)
+      - layered_shape: 3-color layered boutique keychains (flower, heart, cloud, paw, jersey, star)
+      - music_plaque: Scannable Music / Wi-Fi QR plaque with raised media player bar & stand/magnets
+    """
+
+    @staticmethod
+    def _make_revolved_solid(rz_profile: Sequence[Tuple[float, float]], segs: int = 32, cx: float = 0.0, cy: float = 0.0) -> MeshData:
+        n_rings = len(rz_profile)
+        angles = [2.0 * math.pi * k / segs for k in range(segs)]
+        verts: List[List[float]] = []
+        for r, z in rz_profile:
+            for ang in angles:
+                verts.append([cx + r * math.cos(ang), cy + r * math.sin(ang), z])
+        bot_c = len(verts)
+        verts.append([cx, cy, rz_profile[0][1]])
+        top_c = len(verts)
+        verts.append([cx, cy, rz_profile[-1][1]])
+        tris: List[List[int]] = []
+        for k in range(segs):
+            kn = (k + 1) % segs
+            tris.append([bot_c, kn, k])
+        for ri in range(n_rings - 1):
+            b0 = ri * segs
+            b1 = (ri + 1) * segs
+            for k in range(segs):
+                kn = (k + 1) % segs
+                tris.append([b0 + k, b0 + kn, b1 + kn])
+                tris.append([b0 + k, b1 + kn, b1 + k])
+        top_base = (n_rings - 1) * segs
+        for k in range(segs):
+            kn = (k + 1) % segs
+            tris.append([top_c, top_base + k, top_base + kn])
+        return MeshData(np.asarray(verts, dtype=np.float32), np.asarray(tris, dtype=np.int32))
+
+    @staticmethod
+    def _extrude_shapely_poly(poly: Any, z0: float, z1: float) -> MeshData:
+        if poly is None or poly.is_empty:
+            return MeshData()
+        if poly.geom_type == "MultiPolygon":
+            out = MeshData()
+            for g in poly.geoms:
+                out.merge(V4ParametricProductBuilders._extrude_shapely_poly(g, z0, z1))
+            return out
+        try:
+            tri_geoms = list(_shp_cdt(poly).geoms) if _shp_cdt is not None else [t for t in _shp_triangulate(poly) if poly.contains(t.representative_point())]
+        except Exception:
+            tri_geoms = [t for t in _shp_triangulate(poly) if poly.contains(t.representative_point())]
+        vmap: Dict[Tuple[int, int], int] = {}
+        pts2: List[Pt2] = []
+        def get_vi(x: float, y: float) -> int:
+            key = (int(round(x * 10000)), int(round(y * 10000)))
+            if key not in vmap:
+                vmap[key] = len(pts2)
+                pts2.append((x, y))
+            return vmap[key]
+        top_tris: List[Tuple[int, int, int]] = []
+        for t in tri_geoms:
+            c = list(t.exterior.coords)[:-1]
+            if len(c) != 3:
+                continue
+            i0, i1, i2 = get_vi(c[0][0], c[0][1]), get_vi(c[1][0], c[1][1]), get_vi(c[2][0], c[2][1])
+            if i0 == i1 or i1 == i2 or i2 == i0:
+                continue
+            x0, y0 = pts2[i0]; x1, y1 = pts2[i1]; x2, y2 = pts2[i2]
+            if (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) < 0:
+                i1, i2 = i2, i1
+            top_tris.append((i0, i1, i2))
+        if not top_tris:
+            return MeshData()
+        edge_cnt: Dict[Tuple[int, int], int] = {}
+        for a, b, c in top_tris:
+            for u, v in ((a, b), (b, c), (c, a)):
+                edge_cnt[(u, v)] = edge_cnt.get((u, v), 0) + 1
+        b_edges = [(u, v) for (u, v) in edge_cnt if edge_cnt.get((v, u), 0) == 0]
+        n = len(pts2)
+        verts = [[x, y, z0] for x, y in pts2] + [[x, y, z1] for x, y in pts2]
+        tris: List[List[int]] = []
+        for a, b, c in top_tris:
+            tris.append([a + n, b + n, c + n])
+            tris.append([a, c, b])
+        for u, v in b_edges:
+            tris.append([u, v, v + n])
+            tris.append([u, v + n, u + n])
+        return MeshData(np.asarray(verts, dtype=np.float32), np.asarray(tris, dtype=np.int32))
+
+    @staticmethod
+    def _make_involute_gear_poly(z_teeth: int = 12, mod: float = 1.65, phase: float = 0.0, backlash: float = 0.18) -> List[Pt2]:
+        rp = 0.5 * mod * z_teeth
+        ra = rp + 0.85 * mod
+        rf = max(2.2, rp - 1.10 * mod)
+        pts: List[Pt2] = []
+        step = 2.0 * math.pi / z_teeth
+        half_pitch = (0.25 * step) - (backlash / (2.0 * rp))
+        half_root = min(0.32 * step, half_pitch * 1.24)
+        half_tip = max(0.08 * step, half_pitch * 0.62)
+        half_mid = 0.5 * (half_root + half_tip)
+        rm = 0.5 * (rf + ra)
+        for i in range(z_teeth):
+            a0 = phase + i * step
+            for r, ang in (
+                (rf, a0 - half_root), (rm, a0 - half_mid), (ra, a0 - half_tip),
+                (ra, a0 + half_tip), (rm, a0 + half_mid), (rf, a0 + half_root),
+            ):
+                pts.append((r * math.cos(ang), r * math.sin(ang)))
+        return pts
+
+    @classmethod
+    def _make_vgroove_gear_mesh(
+        cls,
+        outer_poly: Sequence[Pt2],
+        z_bot: float,
+        z_top: float,
+        r_bore_out: float,
+        r_bore_waist: float,
+        cx: float = 0.0,
+        cy: float = 0.0,
+    ) -> MeshData:
+        m = len(outer_poly)
+        z_mid = 0.5 * (z_bot + z_top)
+        if m3d is not None:
+            cs = m3d.CrossSection([[(cx + x, cy + y) for x, y in outer_poly]])
+            solid = m3d.Manifold.extrude(cs, z_top - z_bot).translate([0.0, 0.0, z_bot])
+            bore_md = cls._make_revolved_solid(
+                [(r_bore_out, z_bot - 0.15), (r_bore_waist, z_mid), (r_bore_out, z_top + 0.15)],
+                segs=max(32, m // 2), cx=cx, cy=cy,
+            )
+            bore_mf = m3d.Manifold(m3d.Mesh(vert_properties=bore_md.verts, tri_verts=bore_md.tris))
+            return MeshData.from_manifold(solid - bore_mf)
+        angles = [math.atan2(y, x) for x, y in outer_poly]
+        verts: List[List[float]] = []
+        for x, y in outer_poly:
+            verts.append([cx + x, cy + y, z_bot])
+        for x, y in outer_poly:
+            verts.append([cx + x, cy + y, z_top])
+        for ang in angles:
+            verts.append([cx + r_bore_out * math.cos(ang), cy + r_bore_out * math.sin(ang), z_bot])
+        for ang in angles:
+            verts.append([cx + r_bore_waist * math.cos(ang), cy + r_bore_waist * math.sin(ang), z_mid])
+        for ang in angles:
+            verts.append([cx + r_bore_out * math.cos(ang), cy + r_bore_out * math.sin(ang), z_top])
+        tris: List[List[int]] = []
+        o0, o1, i0, im, i1 = 0, m, 2 * m, 3 * m, 4 * m
+        for k in range(m):
+            kn = (k + 1) % m
+            tris.append([o0 + k, o0 + kn, o1 + kn]); tris.append([o0 + k, o1 + kn, o1 + k])
+            tris.append([o1 + k, o1 + kn, i1 + kn]); tris.append([o1 + k, i1 + kn, i1 + k])
+            tris.append([o0 + k, i0 + kn, o0 + kn]); tris.append([o0 + k, i0 + k, i0 + kn])
+            tris.append([i0 + k, im + kn, i0 + kn]); tris.append([i0 + k, im + k, im + kn])
+            tris.append([im + k, i1 + kn, im + kn]); tris.append([im + k, i1 + k, i1 + kn])
+        return MeshData(np.asarray(verts, dtype=np.float32), np.asarray(tris, dtype=np.int32))
+
+    @classmethod
+    def _make_capsule_with_hole(cls, x0: float, x1: float, half_w: float, z0: float, z1: float, slot_x: float, slot_r: float = 2.6) -> MeshData:
+        segs = 20
+        outer: List[Pt2] = []
+        for k in range(segs + 1):
+            a = -0.5 * math.pi + math.pi * k / segs
+            outer.append((x1 + half_w * math.cos(a), half_w * math.sin(a)))
+        for k in range(segs + 1):
+            a = 0.5 * math.pi + math.pi * k / segs
+            outer.append((x0 + half_w * math.cos(a), half_w * math.sin(a)))
+        if m3d is not None:
+            cs = m3d.CrossSection([outer])
+            hole = m3d.CrossSection([SmoothVectorizer.circle_poly(slot_x, 0.0, slot_r, slot_r, segs=28)])
+            return MeshData.from_manifold(m3d.Manifold.extrude(cs - hole, z1 - z0).translate([0.0, 0.0, z0]))
+        if _shp_geom is not None:
+            poly = _shp_geom.Polygon(outer, [SmoothVectorizer.circle_poly(slot_x, 0.0, slot_r, slot_r, segs=24)]).buffer(0)
+            return cls._extrude_shapely_poly(poly, z0, z1)
+        return MeshData.extrude_poly_fan(outer, z0, z1)
+
+    @classmethod
+    def _glyph_mesh_2d(
+        cls,
+        ch: str,
+        target_sz: float,
+        z0: float,
+        z1: float,
+        cx: float,
+        cy: float,
+        char_mask_info: Optional[Dict[str, Any]] = None,
+        font_bytes: Optional[bytes] = None,
+        mirror_x: bool = False,
+    ) -> MeshData:
+        if font_bytes and FontVectorHelper.available():
+            polys = FontVectorHelper.extract_glyph_polygons(font_bytes, ch, size_mm=target_sz)
+            if polys:
+                if mirror_x:
+                    polys = SmoothVectorizer.mirror_x_polys(polys)
+                xs_f = [pt[0] for pl in polys for pt in pl]
+                ys_f = [pt[1] for pl in polys for pt in pl]
+                polys = SmoothVectorizer.transform_polys(polys, dx=cx - 0.5 * (min(xs_f) + max(xs_f)), dy=cy - 0.5 * (min(ys_f) + max(ys_f)))
+                if m3d is not None:
+                    cs = m3d.CrossSection(polys)
+                    if not cs.is_empty():
+                        return MeshData.from_manifold(m3d.Manifold.extrude(cs, z1 - z0).translate([0.0, 0.0, z0]))
+                if _shp_geom is not None:
+                    try:
+                        shp_list = [_shp_geom.Polygon(p).buffer(0) for p in polys if len(p) >= 3]
+                        if shp_list:
+                            # Even-odd XOR so letter holes (A, O, R, B) stay hollow!
+                            u = shp_list[0]
+                            for g in shp_list[1:]:
+                                u = u.symmetric_difference(g)
+                            return cls._extrude_shapely_poly(u.buffer(0), z0, z1)
+                    except Exception:
+                        pass
+        mk = None
+        if char_mask_info and char_mask_info.get("b64"):
+            mk = CustomizerV3Engine._decode_mask_b64(char_mask_info["b64"], int(char_mask_info.get("w", 0)), int(char_mask_info.get("h", 0)))
+        if mk is None or not np.any(mk):
+            mk = fallback_text_mask(ch)
+        if mirror_x:
+            mk = np.fliplr(mk)
+        mh, mw = mk.shape
+        px_mm = target_sz / max(mw, mh, 1)
+        if m3d is not None:
+            polys = SmoothVectorizer.extract_polygons(mk, px_mm, smooth_iters=2, simplify_mm=0.05)
+            if polys:
+                xs_p = [pt[0] for pl in polys for pt in pl]
+                ys_p = [pt[1] for pl in polys for pt in pl]
+                gx0 = 0.5 * (min(xs_p) + max(xs_p))
+                gy0 = 0.5 * (min(ys_p) + max(ys_p))
+                polys = SmoothVectorizer.transform_polys(polys, dx=cx - gx0, dy=cy - gy0)
+                cs = m3d.CrossSection(polys)
+                if not cs.is_empty():
+                    return MeshData.from_manifold(m3d.Manifold.extrude(cs, z1 - z0).translate([0.0, 0.0, z0]))
+        return cls._extrude_mask_centered(mk, z0, z1, px_mm, cx, cy)
+
+    @staticmethod
+    def _extrude_qr_exact(qmat: Any, z0: float, z1: float, px_mm: float, cx: float, cy: float) -> MeshData:
+        """Bit-exact ISO/IEC 18004 QR extrusion: NEVER modifies any module bit, 0 pinch vertices, 0 open edges!"""
+        arr = np.asarray(qmat, dtype=bool)
+        if not np.any(arr) or z1 <= z0 + 1e-6:
+            return MeshData()
+        qh, qw = arr.shape
+        ox = cx - 0.5 * qw * px_mm
+        oy = cy - 0.5 * qh * px_mm
+        eps = min(0.015, px_mm * 0.02)
+        out = MeshData()
+        for r in range(qh):
+            # r=0 is TOP (+Y), r=qh-1 is BOTTOM (-Y)
+            y1 = oy + (qh - r) * px_mm - eps
+            y0 = oy + (qh - 1 - r) * px_mm + eps
+            c = 0
+            while c < qw:
+                if arr[r, c]:
+                    c0 = c
+                    while c < qw and arr[r, c]:
+                        c += 1
+                    x0 = ox + c0 * px_mm + eps
+                    x1 = ox + c * px_mm - eps
+                    out.merge(MeshData.extrude_box(x0, y0, z0, x1, y1, z1))
+                else:
+                    c += 1
+        return out
+
+    @staticmethod
+    def _extrude_mask_centered(
+        mk: Any,
+        z0: float,
+        z1: float,
+        px_mm: float,
+        cx: float,
+        cy: float,
+        smooth_vector: bool = True,
+    ) -> MeshData:
+        arr = np.asarray(mk, dtype=bool)
+        if not np.any(arr):
+            return MeshData()
+        rs, cs = np.nonzero(arr)
+        arr = arr[int(rs.min()):int(rs.max()) + 1, int(cs.min()):int(cs.max()) + 1]
+        mh, mw = arr.shape
+        if smooth_vector and m3d is not None and (mw >= 18 or mh >= 18):
+            try:
+                polys = SmoothVectorizer.extract_polygons(arr, px_mm, smooth_iters=1, simplify_mm=0.05)
+                if polys:
+                    xs = [p[0] for poly in polys for p in poly]
+                    ys = [p[1] for poly in polys for p in poly]
+                    xmid = 0.5 * (min(xs) + max(xs))
+                    ymid = 0.5 * (min(ys) + max(ys))
+                    polys = SmoothVectorizer.transform_polys(polys, dx=cx - xmid, dy=cy - ymid)
+                    mf = m3d.Manifold.extrude(m3d.CrossSection(polys), float(z1 - z0)).translate([0.0, 0.0, float(z0)])
+                    return MeshData.from_manifold(mf)
+            except Exception:
+                pass
+        return MeshData.extrude_mask(arr, z0, z1, px_mm, ox=cx - 0.5 * mw * px_mm, oy=cy - 0.5 * mh * px_mm)
+
+    @staticmethod
+    def _extract_primary_text_layer(scene: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+        for lyr in (scene.get("layers") or []):
+            if not lyr.get("hidden") and lyr.get("type") == "text":
+                t = str(lyr.get("text", "")).strip()
+                if t:
+                    return t, lyr
+        return "ARTHUR", None
+
+    @staticmethod
+    def _make_special_shape_poly(shape_kind: str, w: float, h: float) -> List[Pt2]:
+        sk = str(shape_kind or "flower").lower()
+        rx, ry = 0.5 * w, 0.5 * h
+        if sk == "flower":
+            pts: List[Pt2] = []
+            petals = 8
+            segs = 96
+            for k in range(segs):
+                a = 2.0 * math.pi * k / segs
+                bump = 0.84 + 0.16 * abs(math.sin(0.5 * petals * a)) ** 0.75
+                pts.append((rx * bump * math.cos(a), ry * bump * math.sin(a)))
+            return pts
+        if sk == "paw":
+            # Main pad + 4 toes unioned via shapely/circle approximation
+            if _shp_geom is not None:
+                g = _shp_geom.Point(0.0, -ry * 0.16).buffer(min(rx, ry) * 0.58, resolution=24)
+                toe_r = min(rx, ry) * 0.25
+                for tx, ty in ((-0.54, 0.34), (-0.19, 0.56), (0.19, 0.56), (0.54, 0.34)):
+                    g = _shp_unary_union([g, _shp_geom.Point(rx * tx, ry * ty).buffer(toe_r, resolution=16)])
+                # Connect toes smoothly with gentle dilation/erosion
+                g = g.buffer(min(rx, ry) * 0.10).buffer(-min(rx, ry) * 0.05)
+                if g.geom_type == "MultiPolygon":
+                    g = max(g.geoms, key=lambda p: p.area)
+                pts_paw = [(float(x), float(y)) for x, y in list(g.exterior.coords)[:-1]]
+                if SmoothVectorizer._signed_area(pts_paw) < 0.0:
+                    pts_paw.reverse()
+                return pts_paw
+            return SmoothVectorizer.cloud_poly(w, h)
+        if sk == "jersey":
+            # Crisp athletic football/sports jersey silhouette (straight hem, clean angled short sleeves, curved collar)
+            pts = [
+                (-rx * 0.62, -ry),
+                (rx * 0.62, -ry),
+                (rx * 0.62, ry * 0.12),
+                (rx * 0.88, ry * 0.02),
+                (rx, ry * 0.36),
+                (rx * 0.68, ry * 0.92),
+                (rx * 0.32, ry),
+                (rx * 0.18, ry * 0.88),
+                (0.0, ry * 0.84),
+                (-rx * 0.18, ry * 0.88),
+                (-rx * 0.32, ry),
+                (-rx * 0.68, ry * 0.92),
+                (-rx, ry * 0.36),
+                (-rx * 0.88, ry * 0.02),
+                (-rx * 0.62, ry * 0.12),
+            ]
+            return pts
+        return SmoothVectorizer.make_shape_poly(sk, w, h, corner_r=min(rx, ry) * 0.28)
+
+    # ------------------------------------------------------------------
+    # 1. SPINNING GEAR NAME KEYCHAIN (V-Groove 45-deg Print-in-Place)
+    # ------------------------------------------------------------------
+    @classmethod
+    def build_spinning_gear(
+        cls,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        raw_txt, tlyr = cls._extract_primary_text_layer(scene)
+        chars = [c for c in raw_txt if not c.isspace()][:14] or ["A", "R", "T", "H", "U", "R"]
+        n = len(chars)
+
+        z_teeth = max(10, min(16, int(base.get("gear_teeth", 12))))
+        mod = max(1.3, min(2.3, float(base.get("gear_mod", 1.65))))
+        clr = max(0.20, min(0.45, float(base.get("hub_clearance", 0.30))))
+        base_t = max(1.8, min(4.5, float(base.get("t", 2.4))))
+        gear_h = max(3.2, min(6.5, float(base.get("gear_h", 4.2))))
+        z_gap = 0.24
+        letter_h = max(0.6, min(2.4, float((tlyr or {}).get("z_h", 1.0))))
+
+        c_base = str(base.get("color", "#7C3AED")).upper()
+        c_gear = str(base.get("gear_color", "#F59E0B")).upper()
+        c_let = str((tlyr or {}).get("color", "#FFFFFF")).upper()
+
+        rp = 0.5 * mod * z_teeth
+        ra = rp + 0.85 * mod
+        rf = max(2.4, rp - 1.10 * mod)
+        pitch_step = mod * z_teeth + 0.26
+
+        r_pin_out = min(rf - 1.5 - clr, max(2.6, rf * 0.56))
+        v_depth = min(0.95, (gear_h - z_gap) * 0.28)
+        r_pin_waist = max(1.6, r_pin_out - v_depth)
+        r_bore_out = r_pin_out + clr
+        r_bore_waist = r_pin_waist + clr
+
+        x_positions = [(i - 0.5 * (n - 1)) * pitch_step for i in range(n)]
+        bar_half_w = max(rf + 1.2, 7.6)
+        bar_x0 = x_positions[0] - ra - 4.2
+        bar_x1 = x_positions[-1] + rp * 0.45
+        slot_x = bar_x0 - 0.4
+
+        bar_mesh = cls._make_capsule_with_hole(bar_x0, bar_x1, bar_half_w, 0.0, base_t, slot_x=slot_x, slot_r=2.6)
+        for gx in x_positions:
+            spindle = cls._make_revolved_solid(
+                [
+                    (r_pin_out, max(0.2, base_t - 0.35)),
+                    (r_pin_out, base_t),
+                    (r_pin_waist, base_t + 0.5 * (z_gap + gear_h)),
+                    (r_pin_out, base_t + gear_h),
+                ],
+                segs=28, cx=gx, cy=0.0,
+            )
+            bar_mesh.merge(spindle)
+
+        char_masks = (tlyr or {}).get("char_masks") or []
+        fbytes = (font_cache or {}).get(str((tlyr or {}).get("font_id", ""))) if (tlyr and tlyr.get("font_id")) else None
+
+        gears_mesh = MeshData()
+        letters_mesh = MeshData()
+        gear_centers: List[Dict[str, Any]] = []
+        for idx, (ch, gx) in enumerate(zip(chars, x_positions)):
+            phase = (math.pi / z_teeth) if (idx % 2 == 1) else 0.0
+            gpoly = cls._make_involute_gear_poly(z_teeth=z_teeth, mod=mod, phase=phase, backlash=0.18)
+            gmesh = cls._make_vgroove_gear_mesh(
+                gpoly, z_bot=base_t + z_gap, z_top=base_t + gear_h,
+                r_bore_out=r_bore_out, r_bore_waist=r_bore_waist, cx=gx, cy=0.0,
+            )
+            gears_mesh.merge(gmesh)
+            cmi = char_masks.get(ch) if isinstance(char_masks, dict) else (char_masks[idx] if idx < len(char_masks) else None)
+            target_sz = max(5.4, (rf - 1.0) * 1.48)
+            lmesh = cls._glyph_mesh_2d(
+                ch, target_sz=target_sz, z0=base_t + gear_h, z1=base_t + gear_h + letter_h,
+                cx=gx, cy=0.0, char_mask_info=cmi, font_bytes=fbytes,
+            )
+            letters_mesh.merge(lmesh)
+            gear_centers.append({"x": round(gx, 3), "y": 0.0, "dir": (1 if idx % 2 == 0 else -1), "r": round(ra, 2)})
+
+        palette: List[str] = []
+        def pal_idx(hx: str) -> int:
+            h = hx if hx.startswith("#") else f"#{hx}"
+            if h not in palette:
+                palette.append(h)
+            return palette.index(h)
+
+        parts = [
+            {"name": "Gear_Base_Bar", "mesh": bar_mesh, "color_idx": pal_idx(c_base), "hex": c_base, "anim": "static"},
+            {"name": "Spinning_Gears", "mesh": gears_mesh, "color_idx": pal_idx(c_gear), "hex": c_gear, "anim": "gears"},
+            {"name": "Gear_Letters", "mesh": letters_mesh, "color_idx": pal_idx(c_let), "hex": c_let, "anim": "gears"},
+        ]
+        meta = {"gear_centers": gear_centers, "builder": "spinning_gear"}
+        return parts, palette, meta
+
+    # ------------------------------------------------------------------
+    # 2. FLEXI ARTICULATED NAME KEYCHAIN (Print-in-Place Chain Links)
+    # ------------------------------------------------------------------
+    @classmethod
+    def build_flexi_name(
+        cls,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        raw_txt, tlyr = cls._extract_primary_text_layer(scene)
+        chars = [c for c in raw_txt if not c.isspace()][:16] or ["O", "R", "C", "A"]
+        n = len(chars)
+
+        tile_w = max(13.0, min(24.0, float(base.get("tile_w", 16.0))))
+        tile_h = max(14.0, min(26.0, float(base.get("tile_h", 18.0))))
+        base_t = max(3.6, min(6.5, float(base.get("t", 4.6))))
+        clr = max(0.25, min(0.50, float(base.get("hub_clearance", 0.35))))
+        letter_h = max(0.6, min(2.0, float((tlyr or {}).get("z_h", 1.0))))
+        c_base = str(base.get("color", "#0EA5E9")).upper()
+        c_let = str((tlyr or {}).get("color", "#FFFFFF")).upper()
+
+        gap_x = 3.2 + clr
+        step = tile_w + gap_x
+        xs = [(i - 0.5 * (n - 1)) * step for i in range(n)]
+
+        tiles_mesh = MeshData()
+        letters_mesh = MeshData()
+        char_masks = (tlyr or {}).get("char_masks") or []
+        fbytes = (font_cache or {}).get(str((tlyr or {}).get("font_id", ""))) if (tlyr and tlyr.get("font_id")) else None
+
+        # Keyring tab on left of tile 0
+        tab_cx = xs[0] - 0.5 * tile_w - 3.6
+        tab_mesh = cls._make_capsule_with_hole(tab_cx, xs[0] - 0.5 * tile_w + 1.5, 4.8, 0.0, base_t, slot_x=tab_cx, slot_r=2.4)
+        tiles_mesh.merge(tab_mesh)
+
+        for idx, (ch, cx) in enumerate(zip(chars, xs)):
+            tpoly = SmoothVectorizer.rounded_rect_poly(tile_w, tile_h, r=min(3.5, tile_w * 0.22))
+            tpoly = SmoothVectorizer.transform_polys([tpoly], dx=cx, dy=0.0)[0]
+            if m3d is not None:
+                cs = m3d.CrossSection([tpoly])
+                tmesh = MeshData.from_manifold(m3d.Manifold.extrude(cs, base_t))
+            else:
+                tmesh = MeshData.extrude_poly_fan(tpoly, 0.0, base_t)
+            tiles_mesh.merge(tmesh)
+
+            # Print-in-place captive barrel-hinge connector between tile idx and idx+1
+            if idx < n - 1:
+                x_mid = 0.5 * (cx + xs[idx + 1])
+                pin_r = max(1.1, base_t * 0.24)
+                z_c = 0.5 * base_t
+                # Side arms from tile idx holding the central pin
+                arm_y = tile_h * 0.26
+                arm_w = 1.8
+                for sgn in (-1.0, 1.0):
+                    y0 = sgn * arm_y - 0.5 * arm_w
+                    y1 = sgn * arm_y + 0.5 * arm_w
+                    tiles_mesh.merge(MeshData.extrude_box(cx + 0.5 * tile_w - 0.8, y0, z_c - pin_r, x_mid + pin_r, y1, z_c + pin_r))
+                # Vertical-axis / Y-axis cylindrical pin spanning between the two arms
+                tiles_mesh.merge(MeshData.extrude_box(x_mid - pin_r, -arm_y, z_c - pin_r, x_mid + pin_r, arm_y, z_c + pin_r))
+                # Captive bridge loop from tile idx+1 wrapping around the pin with clearance clr
+                loop_y = arm_y - 0.5 * arm_w - clr
+                # Top & bottom bridge bars + front nose (clears pin by clr)
+                if loop_y > 1.2:
+                    x_loop_in = x_mid + pin_r + clr
+                    x_loop_out = xs[idx + 1] - 0.5 * tile_w + 0.8
+                    x_nose_in = x_mid - pin_r - clr - 1.3
+                    x_nose_out = x_mid - pin_r - clr
+                    # Bottom & top straps over/under pin
+                    z_bot_h = max(0.8, z_c - pin_r - clr)
+                    z_top_l = min(base_t - 0.8, z_c + pin_r + clr)
+                    if z_bot_h >= 0.7 and (base_t - z_top_l) >= 0.7:
+                        tiles_mesh.merge(MeshData.extrude_box(x_nose_in, -loop_y, 0.0, x_loop_out, loop_y, z_bot_h))
+                        tiles_mesh.merge(MeshData.extrude_box(x_nose_in, -loop_y, z_top_l, x_loop_out, loop_y, base_t))
+                        tiles_mesh.merge(MeshData.extrude_box(x_nose_in, -loop_y, 0.0, x_nose_out, loop_y, base_t))
+                    else:
+                        # Clean center hook link
+                        tiles_mesh.merge(MeshData.extrude_box(x_loop_in, -loop_y, 0.4, x_loop_out, loop_y, base_t - 0.4))
+
+            cmi = char_masks.get(ch) if isinstance(char_masks, dict) else (char_masks[idx] if idx < len(char_masks) else None)
+            lmesh = cls._glyph_mesh_2d(
+                ch, target_sz=min(tile_w, tile_h) * 0.64, z0=base_t, z1=base_t + letter_h,
+                cx=cx, cy=0.0, char_mask_info=cmi, font_bytes=fbytes,
+            )
+            letters_mesh.merge(lmesh)
+
+        palette = [c_base] + ([c_let] if c_let != c_base else [])
+        parts = [
+            {"name": "Flexi_Tiles_Hinges", "mesh": tiles_mesh, "color_idx": 0, "hex": c_base},
+            {"name": "Flexi_Letters", "mesh": letters_mesh, "color_idx": (1 if len(palette) > 1 else 0), "hex": c_let},
+        ]
+        return parts, palette, {"builder": "flexi_name"}
+
+    # ------------------------------------------------------------------
+    # 3. DUAL NAME ILLUSION (3D Flip Ambigram +/-45 deg)
+    # ------------------------------------------------------------------
+    @classmethod
+    def build_dual_illusion(
+        cls,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        raw_a, tlyr = cls._extract_primary_text_layer(scene)
+        raw_b = str(base.get("text_b", "LIFE")).strip() or "LIFE"
+        a_chars = [c for c in raw_a.upper() if not c.isspace()][:10] or ["L", "O", "V", "E"]
+        b_chars = [c for c in raw_b.upper() if not c.isspace()][:10] or ["L", "I", "F", "E"]
+        n = max(len(a_chars), len(b_chars))
+        while len(a_chars) < n:
+            a_chars.append(a_chars[-1])
+        while len(b_chars) < n:
+            b_chars.append(b_chars[-1])
+
+        cell = max(14.0, min(28.0, float(base.get("cell_mm", 18.0))))
+        h_let = max(14.0, min(36.0, float(base.get("letter_h_3d", 22.0))))
+        base_t = max(2.8, min(8.0, float(base.get("t", 4.0))))
+        gap = 3.2
+        step = cell + gap
+        c_base = str(base.get("color", "#0F172A")).upper()
+        c_let = str((tlyr or {}).get("color", "#F59E0B")).upper()
+
+        tot_w = n * step + 16.0
+        tot_d = cell * 1.48 + 10.0
+        bpoly = SmoothVectorizer.rounded_rect_poly(tot_w, tot_d, r=5.0)
+        if m3d is not None:
+            base_mesh = MeshData.from_manifold(m3d.Manifold.extrude(m3d.CrossSection([bpoly]), base_t))
+        else:
+            base_mesh = MeshData.extrude_poly_fan(bpoly, 0.0, base_t)
+
+        fbytes = (font_cache or {}).get(str((tlyr or {}).get("font_id", ""))) if (tlyr and tlyr.get("font_id")) else None
+        letters_mesh = MeshData()
+        c45 = math.cos(math.pi / 4.0)
+        s45 = math.sin(math.pi / 4.0)
+
+        for idx in range(n):
+            cx = (idx - 0.5 * (n - 1)) * step
+            ca, cb = a_chars[idx], b_chars[idx]
+
+            if m3d is not None:
+                # Exact smooth 3D CSG intersection via manifold3d!
+                def _standing_extrude(ch: str, rot_z_deg: float) -> Any:
+                    polys: List[List[Pt2]] = []
+                    if fbytes and FontVectorHelper.available():
+                        polys = FontVectorHelper.extract_glyph_polygons(fbytes, ch, size_mm=cell * 0.74)
+                    if not polys:
+                        mk0 = np.asarray(fallback_text_mask(ch), dtype=bool)
+                        # Upscale 4x and bridge 8-connected diagonal corners so O, V, W, X, A, K, M, N, S are 100% solid!
+                        mh0, mw0 = mk0.shape
+                        mk = np.zeros((mh0 * 4 + 4, mw0 * 4 + 4), dtype=bool)
+                        for r in range(mh0):
+                            for c in range(mw0):
+                                if mk0[r, c]:
+                                    mk[r * 4 + 2:r * 4 + 6, c * 4 + 2:c * 4 + 6] = True
+                                    # Bridge diagonal neighbors cleanly
+                                    if r + 1 < mh0 and c + 1 < mw0 and mk0[r + 1, c + 1]:
+                                        mk[r * 4 + 4:r * 4 + 8, c * 4 + 4:c * 4 + 8] = True
+                                    if r + 1 < mh0 and c - 1 >= 0 and mk0[r + 1, c - 1]:
+                                        mk[r * 4 + 4:r * 4 + 8, c * 4:c * 4 + 4] = True
+                        mh, mw = mk.shape
+                        px = (cell * 0.74) / max(mw, mh, 1)
+                        polys = SmoothVectorizer.extract_polygons(mk, px, smooth_iters=1, simplify_mm=0.08)
+                    if not polys:
+                        polys = [SmoothVectorizer.rounded_rect_poly(cell * 0.5, cell * 0.65, r=1.0)]
+                    ys = [p[1] for poly in polys for p in poly]
+                    xs = [p[0] for poly in polys for p in poly]
+                    ymin, ymax = min(ys), max(ys)
+                    xmin, xmax = min(xs), max(xs)
+                    sy = h_let / max(1e-3, ymax - ymin)
+                    sx = (cell * 0.72) / max(1e-3, xmax - xmin)
+                    xm = 0.5 * (xmin + xmax)
+                    norm_polys = [[((x - xm) * sx, (y - ymin) * sy) for x, y in poly] for poly in polys]
+                    cs = m3d.CrossSection(norm_polys)
+                    try:
+                        cs = SmoothVectorizer.cs_offset(cs, 0.95)
+                    except Exception:
+                        pass
+                    depth = cell * 1.7
+                    mf = m3d.Manifold.extrude(cs, depth).translate([0.0, 0.0, -0.5 * depth])
+                    mf = mf.rotate([90.0, 0.0, rot_z_deg])
+                    return mf
+                ma_mf = _standing_extrude(ca, -45.0)
+                mb_mf = _standing_extrude(cb, 45.0)
+                inter = (ma_mf ^ mb_mf).translate([cx, 0.0, base_t - 0.4])
+                # Strictly keep ONLY physically grounded bodies (min_z <= base_t + 0.35 -> ZERO floating parts!)
+                try:
+                    grounded = [c for c in inter.decompose() if c.volume() > 3.0 and c.bounding_box()[2] <= base_t + 0.35]
+                    for gc in grounded:
+                        letters_mesh.merge(MeshData.from_manifold(gc))
+                except Exception:
+                    letters_mesh.merge(MeshData.from_manifold(inter))
+            else:
+                # Pure-NumPy watertight fallback: run-length merged solid boxes rotated 45 deg (guaranteed 0 open edges!)
+                ma = fallback_text_mask(ca)
+                mb = fallback_text_mask(cb)
+                G = 10
+                ha, wa = ma.shape
+                hb, wb = mb.shape
+                du = (cell * 0.68) / G
+                dz = h_let / G
+                eps = 1e-3
+                for rz in range(G):
+                    ya = min(ha - 1, int((G - 1 - rz) * ha / G))
+                    yb = min(hb - 1, int((G - 1 - rz) * hb / G))
+                    u_on = [bool(ma[ya, min(wa - 1, int(ru * wa / G))]) for ru in range(G)]
+                    v_on = [bool(mb[yb, min(wb - 1, int(rv * wb / G))]) for rv in range(G)]
+                    # Find contiguous runs in u and v to minimize tris and guarantee closed boxes
+                    def _runs(arr: List[bool]) -> List[Tuple[int, int]]:
+                        out: List[Tuple[int, int]] = []
+                        st = -1
+                        for k, val in enumerate(arr):
+                            if val and st < 0:
+                                st = k
+                            elif not val and st >= 0:
+                                out.append((st, k)); st = -1
+                        if st >= 0:
+                            out.append((st, len(arr)))
+                        return out
+                    for u0, u1 in _runs(u_on):
+                        for v0, v1 in _runs(v_on):
+                            ua = (u0 - 0.5 * G) * du + eps
+                            ub = (u1 - 0.5 * G) * du - eps
+                            va = (v0 - 0.5 * G) * du + eps
+                            vb = (v1 - 0.5 * G) * du - eps
+                            za = base_t + rz * dz
+                            zb = base_t + (rz + 1) * dz
+                            corners_uv = [(ua, va), (ub, va), (ub, vb), (ua, vb)]
+                            poly_xy = [(cx + u * c45 - v * s45, u * s45 + v * c45) for u, v in corners_uv]
+                            letters_mesh.merge(MeshData.extrude_poly_fan(poly_xy, za, zb))
+
+        palette = [c_base] + ([c_let] if c_let != c_base else [])
+        parts = [
+            {"name": "Dual_Base", "mesh": base_mesh, "color_idx": 0, "hex": c_base},
+            {"name": "Dual_Letters", "mesh": letters_mesh, "color_idx": (1 if len(palette) > 1 else 0), "hex": c_let},
+        ]
+        return parts, palette, {"builder": "dual_illusion"}
+
+    # ------------------------------------------------------------------
+    # 4. LAYERED BOUTIQUE SHAPE KEYCHAINS (Flower / Heart / Cloud / Paw / Jersey / Star)
+    # ------------------------------------------------------------------
+    @classmethod
+    def build_layered_shape(
+        cls,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        raw_txt, tlyr = cls._extract_primary_text_layer(scene)
+        shape_kind = str(base.get("shape", "flower")).lower()
+        bw = max(30.0, min(140.0, float(base.get("w", 64.0))))
+        bh = max(24.0, min(120.0, float(base.get("h", 48.0))))
+        base_t = max(1.6, min(5.0, float(base.get("t", 2.4))))
+        mid_h = max(0.8, min(3.0, float(base.get("mid_h", 1.2))))
+        letter_h = max(0.6, min(2.4, float((tlyr or {}).get("z_h", 1.0))))
+        rim_w = max(1.6, min(6.0, float(base.get("rim_w", 2.8))))
+
+        c_outer = str(base.get("color", "#EC4899")).upper()
+        c_mid = str(base.get("mid_color", "#FDF2F8")).upper()
+        c_let = str((tlyr or {}).get("color", "#831843")).upper()
+
+        outer_poly = cls._make_special_shape_poly(shape_kind, bw, bh)
+        # Compute exact top edge near x=0 so the keyring tab ALWAYS fuses solidly into the body (0 floating parts!)
+        near_top = [y for x, y in outer_poly if abs(x) <= max(6.0, bw * 0.18)]
+        top_anchor_y = max(near_top) if near_top else (0.42 * bh)
+        tab_r_out = 5.4
+        tab_r_in = 2.5
+        tab_y = top_anchor_y + 2.8
+        bridge_poly = [(-4.2, top_anchor_y - 4.5), (4.2, top_anchor_y - 4.5), (4.2, tab_y), (-4.2, tab_y)]
+
+        if m3d is not None:
+            cs_out = m3d.CrossSection([outer_poly])
+            cs_br = m3d.CrossSection([bridge_poly])
+            cs_tab = m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, tab_y, tab_r_out, tab_r_out, segs=28)])
+            cs_hole = m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, tab_y, tab_r_in, tab_r_in, segs=24)])
+            outer_mesh = MeshData.from_manifold(m3d.Manifold.extrude((cs_out + cs_br + cs_tab) - cs_hole, base_t))
+            cs_mid = SmoothVectorizer.cs_offset(cs_out, -rim_w)
+            mid_mesh = MeshData.from_manifold(m3d.Manifold.extrude(cs_mid, mid_h).translate([0.0, 0.0, base_t])) if not cs_mid.is_empty() else MeshData()
+        elif _shp_geom is not None:
+            g_out = _shp_geom.Polygon(outer_poly).buffer(0)
+            g_br = _shp_geom.Polygon(bridge_poly).buffer(0)
+            g_tab = _shp_geom.Point(0.0, tab_y).buffer(tab_r_out, resolution=20)
+            g_hole = _shp_geom.Point(0.0, tab_y).buffer(tab_r_in, resolution=18)
+            g_base = _shp_unary_union([g_out, g_br, g_tab]).difference(g_hole).buffer(0)
+            outer_mesh = cls._extrude_shapely_poly(g_base, 0.0, base_t)
+            g_mid = g_out.buffer(-rim_w).buffer(0)
+            mid_mesh = cls._extrude_shapely_poly(g_mid, base_t, base_t + mid_h) if not g_mid.is_empty else MeshData()
+        else:
+            outer_mesh = MeshData.extrude_poly_fan(outer_poly, 0.0, base_t)
+            mid_mesh = MeshData.extrude_poly_fan([(x * 0.85, y * 0.85) for x, y in outer_poly], base_t, base_t + mid_h)
+
+        # Text centered on mid cushion
+        fbytes = (font_cache or {}).get(str((tlyr or {}).get("font_id", ""))) if (tlyr and tlyr.get("font_id")) else None
+        text_mesh = MeshData()
+        tw = bw * 0.68
+        th = bh * 0.34
+        if fbytes and FontVectorHelper.available():
+            polys = FontVectorHelper.extract_text_polygons(fbytes, raw_txt, target_w=tw, target_h=th)
+            if polys and m3d is not None:
+                cs_t = m3d.CrossSection(polys)
+                if not cs_t.is_empty():
+                    text_mesh = MeshData.from_manifold(m3d.Manifold.extrude(cs_t, letter_h).translate([0.0, 0.0, base_t + mid_h]))
+        if len(text_mesh.tris) == 0:
+            mk = None
+            if tlyr and tlyr.get("mask_b64"):
+                mk = CustomizerV3Engine._decode_mask_b64(tlyr["mask_b64"], int(tlyr.get("mask_w", 0)), int(tlyr.get("mask_h", 0)))
+            if mk is None or not np.any(mk):
+                mk = fallback_text_mask(raw_txt)
+            mh, mw = mk.shape
+            px = min(tw / max(mw, 1), th / max(mh, 1))
+            lx_t = float((tlyr or {}).get("x", 0.0)); ly_t = float((tlyr or {}).get("y", 0.0))
+            text_mesh = cls._extrude_mask_centered(mk, base_t + mid_h, base_t + mid_h + letter_h, px, lx_t, ly_t)
+
+        palette: List[str] = []
+        def pidx(hx: str) -> int:
+            h = hx if hx.startswith("#") else f"#{hx}"
+            if h not in palette:
+                palette.append(h)
+            return palette.index(h)
+
+        parts = [
+            {"name": "Outer_Halo_Base", "mesh": outer_mesh, "color_idx": pidx(c_outer), "hex": c_outer},
+            {"name": "Inner_Cushion_Plate", "mesh": mid_mesh, "color_idx": pidx(c_mid), "hex": c_mid},
+            {"name": "Raised_Name", "mesh": text_mesh, "color_idx": pidx(c_let), "hex": c_let},
+        ]
+        return parts, palette, {"builder": "layered_shape"}
+
+    # ------------------------------------------------------------------
+    # 5. MUSIC / SPOTIFY-STYLE & WI-FI QR STAND PLAQUE
+    # ------------------------------------------------------------------
+    @classmethod
+    def build_music_plaque(
+        cls,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        bw = max(64.0, min(160.0, float(base.get("w", 86.0))))
+        bh = max(84.0, min(200.0, float(base.get("h", 118.0))))
+        base_t = max(2.4, min(6.0, float(base.get("t", 3.2))))
+        relief_h = 1.0
+
+        c_base = str(base.get("color", "#0F172A")).upper()
+        c_pad = str(base.get("pad_color", "#FFFFFF")).upper()
+        c_accent = str(base.get("accent_color", "#22C55E")).upper()
+
+        layers = [l for l in (scene.get("layers") or []) if not l.get("hidden")]
+
+        bpoly = SmoothVectorizer.rounded_rect_poly(bw, bh, r=7.0)
+        if m3d is not None:
+            base_mesh = MeshData.from_manifold(m3d.Manifold.extrude(m3d.CrossSection([bpoly]), base_t))
+        else:
+            base_mesh = MeshData.extrude_poly_fan(bpoly, 0.0, base_t)
+
+        # Optional snap-on desk stand printed flat on the bed (Z=0..base_t) cleanly below the plaque
+        if str(base.get("accessory", "stand")) == "stand":
+            st_w = bw * 0.62
+            st_y0 = -0.5 * bh - 24.0
+            st_y1 = -0.5 * bh - 6.0
+            slot_t = base_t + 0.35
+            base_mesh.merge(MeshData.extrude_box(-0.5 * st_w, st_y0, 0.0, 0.5 * st_w, st_y1, 2.4))
+            base_mesh.merge(MeshData.extrude_box(-0.5 * st_w, st_y0, 2.4, 0.5 * st_w, 0.5 * (st_y0 + st_y1) - 0.5 * slot_t, 7.6))
+            base_mesh.merge(MeshData.extrude_box(-0.5 * st_w, 0.5 * (st_y0 + st_y1) + 0.5 * slot_t, 2.4, 0.5 * st_w, st_y1, 7.6))
+
+        pad_mesh = MeshData()
+        qr_mesh = MeshData()
+        accent_mesh = MeshData()
+        text_mesh = MeshData()
+
+        # 1) QR Code layer(s) — respect exact user (x, y, w, h)
+        qr_layers = [l for l in layers if l.get("type") == "qr"]
+        if not qr_layers:
+            qr_layers = [{"type": "qr", "x": 0.0, "y": bh * 0.19, "w": min(bw * 0.62, bh * 0.44), "h": min(bw * 0.62, bh * 0.44), "qr_text": "https://orcaslicer.com"}]
+        for ql in qr_layers:
+            qr_txt = str(ql.get("qr_text", "https://orcaslicer.com")).strip() or "https://orcaslicer.com"
+            qcx = float(ql.get("x", 0.0))
+            qcy = float(ql.get("y", bh * 0.19))
+            qbox = max(18.0, min(bw - 8.0, float(ql.get("w", min(bw * 0.62, bh * 0.44))), float(ql.get("h", min(bw * 0.62, bh * 0.44)))))
+            qmat = QREncoder.encode(qr_txt, ecc="M")
+            qh, qw = qmat.shape
+            # Full ISO 4-module white quiet zone inside pad so ANY phone camera scans instantly!
+            pad_size = min(bw - 6.0, qbox + 6.4)
+            q_px = pad_size / float(max(qw, qh, 1) + 8)
+            pad_poly = SmoothVectorizer.rounded_rect_poly(pad_size, pad_size, r=3.6)
+            pad_poly = SmoothVectorizer.transform_polys([pad_poly], dx=qcx, dy=qcy)[0]
+            pad_mesh.merge(MeshData.extrude_poly_fan(pad_poly, base_t, base_t + 0.6))
+            qr_mesh.merge(cls._extrude_qr_exact(qmat, base_t + 0.6, base_t + 0.6 + relief_h, q_px, qcx, qcy))
+
+        # 2) Movable/resizable Player Controls bar (Music mode only; hidden in Wi-Fi mode!)
+        plaque_mode = str(base.get("plaque_mode", "music")).lower()
+        pb_layers = [l for l in layers if l.get("type") == "shape" and l.get("shape") == "player_bar"]
+        has_any_pb_in_scene = any(l.get("type") == "shape" and l.get("shape") == "player_bar" for l in (scene.get("layers") or []))
+        show_player = (plaque_mode != "wifi") and (bool(pb_layers) or not has_any_pb_in_scene)
+        if show_player:
+            if pb_layers:
+                pbl = pb_layers[0]
+                pcx = float(pbl.get("x", 0.0))
+                pcy = float(pbl.get("y", -bh * 0.34))
+                bar_w = max(24.0, min(bw - 6.0, float(pbl.get("w", bw * 0.78))))
+                bar_h = max(12.0, min(40.0, float(pbl.get("h", 20.0))))
+            else:
+                pcx, pcy, bar_w, bar_h = 0.0, -bh * 0.31, bw * 0.78, 20.0
+            prog = max(0.0, min(1.0, float(base.get("player_progress", 38.0)) / 100.0))
+            btn_kind = str(base.get("player_btn", "play")).lower()  # play | pause | none
+            show_skip = bool(base.get("player_skip", True))
+            bar_y = pcy + bar_h * 0.30
+            py = pcy - bar_h * 0.28
+            # Timeline bar + draggable progress scrub knob
+            accent_mesh.merge(MeshData.extrude_box(pcx - 0.5 * bar_w, bar_y - 0.9, base_t, pcx + 0.5 * bar_w, bar_y + 0.9, base_t + relief_h))
+            knob_x = pcx + (prog - 0.5) * bar_w
+            knob_poly = SmoothVectorizer.circle_poly(knob_x, bar_y, 2.4, 2.4, segs=20)
+            accent_mesh.merge(MeshData.extrude_poly_fan(knob_poly, base_t, base_t + relief_h + 0.4))
+            play_sc = max(0.65, min(1.5, bar_h / 20.0))
+            if btn_kind == "play":
+                play_tri = [(pcx - 3.6 * play_sc, py - 4.4 * play_sc), (pcx + 4.6 * play_sc, py), (pcx - 3.6 * play_sc, py + 4.4 * play_sc)]
+                accent_mesh.merge(MeshData.extrude_poly_fan(play_tri, base_t, base_t + relief_h))
+            elif btn_kind == "pause":
+                pw = 1.8 * play_sc
+                pg = 1.6 * play_sc
+                ph = 4.2 * play_sc
+                accent_mesh.merge(MeshData.extrude_box(pcx - pg - pw, py - ph, base_t, pcx - pg, py + ph, base_t + relief_h))
+                accent_mesh.merge(MeshData.extrude_box(pcx + pg, py - ph, base_t, pcx + pg + pw, py + ph, base_t + relief_h))
+            if show_skip:
+                skip_dx = min(18.0, bar_w * 0.25)
+                for sgn in (-1.0, 1.0):
+                    sx = pcx + sgn * skip_dx
+                    tri_pts = [(sx + sgn * 3.0 * play_sc, py - 3.0 * play_sc), (sx - sgn * 3.0 * play_sc, py), (sx + sgn * 3.0 * play_sc, py + 3.0 * play_sc)]
+                    if SmoothVectorizer._signed_area(tri_pts) < 0:
+                        tri_pts.reverse()
+                    accent_mesh.merge(MeshData.extrude_poly_fan(tri_pts, base_t, base_t + relief_h))
+                    accent_mesh.merge(MeshData.extrude_box(sx + sgn * 3.4 * play_sc - 0.7, py - 3.0 * play_sc, base_t, sx + sgn * 3.4 * play_sc + 0.7, py + 3.0 * play_sc, base_t + relief_h))
+
+        # 3) Text layers (Title, Subtitle, and any user-added text) — respect exact (x, y, w, h, rot)
+        txt_layers = [l for l in layers if l.get("type") == "text"]
+        if not txt_layers:
+            txt_layers = [
+                {"type": "text", "text": "OUR SONG", "x": 0.0, "y": -bh * 0.11, "w": bw * 0.78, "h": 9.5, "rot": 0.0},
+                {"type": "text", "text": "SEVENLABS 3D", "x": 0.0, "y": -bh * 0.19, "w": bw * 0.68, "h": 6.0, "rot": 0.0},
+            ]
+        for tl in txt_layers:
+            txt_val = str(tl.get("text", "TEXT")).strip()
+            if not txt_val:
+                continue
+            tcx = float(tl.get("x", 0.0))
+            tcy = float(tl.get("y", -bh * 0.12))
+            tw = max(10.0, float(tl.get("w", bw * 0.72)))
+            th = max(4.0, float(tl.get("h", 8.5)))
+            trot = float(tl.get("rot", 0.0))
+            fid = str(tl.get("font_id", "") or "")
+            fbytes = (font_cache or {}).get(fid) if fid else None
+            if fbytes and m3d is not None and FontVectorHelper.available():
+                try:
+                    fpolys = FontVectorHelper.extract_text_polygons(fbytes, txt_val, tw, th)
+                    if fpolys:
+                        mf_t = m3d.Manifold.extrude(m3d.CrossSection(fpolys), relief_h).translate([0.0, 0.0, base_t])
+                        t_md = MeshData.from_manifold(mf_t)
+                        if abs(trot) > 0.5 and len(t_md.verts) > 0:
+                            rad = math.radians(-trot)
+                            ca, sa = math.cos(rad), math.sin(rad)
+                            vx, vy = t_md.verts[:, 0].copy(), t_md.verts[:, 1].copy()
+                            t_md.verts[:, 0] = vx * ca - vy * sa
+                            t_md.verts[:, 1] = vx * sa + vy * ca
+                        if len(t_md.verts) > 0:
+                            t_md.verts[:, 0] += tcx
+                            t_md.verts[:, 1] += tcy
+                        text_mesh.merge(t_md)
+                        continue
+                except Exception:
+                    pass
+            mk = None
+            if tl.get("mask_b64") and tl.get("mask_w") and tl.get("mask_h"):
+                try:
+                    raw = base64.b64decode(tl["mask_b64"])
+                    mw, mh = int(tl["mask_w"]), int(tl["mask_h"])
+                    if len(raw) >= mw * mh:
+                        mk = (np.frombuffer(raw[:mw * mh], dtype=np.uint8).reshape((mh, mw)) > 127)
+                except Exception:
+                    mk = None
+            if mk is None or not np.any(mk):
+                mk = fallback_text_mask(txt_val)
+            mh, mw = mk.shape
+            px = min(tw / max(mw, 1), th / max(mh, 1))
+            t_md = cls._extrude_mask_centered(mk, base_t, base_t + relief_h, px, 0.0, 0.0)
+            if abs(trot) > 0.5 and len(t_md.verts) > 0:
+                rad = math.radians(-trot)
+                ca, sa = math.cos(rad), math.sin(rad)
+                vx, vy = t_md.verts[:, 0].copy(), t_md.verts[:, 1].copy()
+                t_md.verts[:, 0] = vx * ca - vy * sa
+                t_md.verts[:, 1] = vx * sa + vy * ca
+            if len(t_md.verts) > 0:
+                t_md.verts = np.array(t_md.verts, dtype=np.float32, copy=True)
+                t_md.verts[:, 0] += tcx
+                t_md.verts[:, 1] += tcy
+            text_mesh.merge(t_md)
+
+        # 4) Extra user-added loops at their exact (x, y)
+        for lyr in layers:
+            if lyr.get("type") == "loop":
+                lx, ly = float(lyr.get("x", 0.0)), float(lyr.get("y", bh * 0.5 + 3.0))
+                od = max(6.0, float(lyr.get("od", 10.4)))
+                id_mm = max(2.5, min(od - 2.4, float(lyr.get("id_mm", 4.8))))
+                if m3d is not None:
+                    outer = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, od * 0.5, od * 0.5, segs=28)])
+                    inner = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, id_mm * 0.5, id_mm * 0.5, segs=24)])
+                    base_mesh.merge(MeshData.from_manifold(m3d.Manifold.extrude(outer - inner, base_t)))
+
+        palette: List[str] = []
+        def pidx(hx: str) -> int:
+            h = hx if hx.startswith("#") else f"#{hx}"
+            if h not in palette:
+                palette.append(h)
+            return palette.index(h)
+
+        c_text = str((txt_layers[0].get("color") if txt_layers else None) or c_pad).upper()
+        parts = [
+            {"name": "Plaque_Base_QR", "mesh": base_mesh, "color_idx": pidx(c_base), "hex": c_base},
+            {"name": "QR_Pad", "mesh": pad_mesh, "color_idx": pidx(c_pad), "hex": c_pad},
+            {"name": "Plaque_Text", "mesh": text_mesh, "color_idx": pidx(c_text), "hex": c_text},
+        ]
+        if len(accent_mesh.verts) > 0 and len(accent_mesh.tris) > 0:
+            parts.append({"name": "Player_Controls", "mesh": accent_mesh, "color_idx": pidx(c_accent), "hex": c_accent})
+        parts[0]["mesh"].merge(qr_mesh)
+        return parts, palette, {"builder": "music_plaque"}
+
+    @classmethod
+    def apply_extra_layers(
+        cls,
+        parts: List[Dict[str, Any]],
+        palette: List[str],
+        scene: Dict[str, Any],
+        image_cache: Optional[Dict[str, Any]] = None,
+        font_cache: Optional[Dict[str, bytes]] = None,
+        z_top: float = 3.2,
+        base_t: float = 3.2,
+        skip_types: Sequence[str] = ("text",),
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Render any user-added icon, image, qr, shape, loop, hole, or nfc layers on top of v4 builders."""
+        img_c = image_cache or {}
+        layers = [l for l in (scene.get("layers") or []) if not l.get("hidden")]
+        if not layers or not parts:
+            return parts, palette
+
+        def _get_or_add_part(hex_col: str, pname: str) -> Dict[str, Any]:
+            hx = hex_col.upper() if hex_col.startswith("#") else f"#{hex_col.upper()}"
+            for p in parts:
+                if str(p.get("hex", "")).upper() == hx:
+                    return p
+            if hx not in palette:
+                palette.append(hx)
+            np_dict = {"name": pname, "mesh": MeshData(), "color_idx": palette.index(hx), "hex": hx}
+            parts.append(np_dict)
+            return np_dict
+
+        for lyr in layers:
+            lt = str(lyr.get("type", "")).lower()
+            if lt in skip_types:
+                continue
+            if lt == "shape" and str(lyr.get("shape", "")).lower() == "player_bar":
+                continue
+
+            lx = float(lyr.get("x", 0.0))
+            ly = float(lyr.get("y", 0.0))
+            rot = float(lyr.get("rot", 0.0))
+            z_h = max(0.4, min(6.0, float(lyr.get("z_h", 1.0))))
+            mode = str(lyr.get("mode", "raise")).lower()
+
+            if lt == "loop":
+                od = max(6.0, float(lyr.get("od", 10.4)))
+                id_mm = max(2.4, min(od - 2.4, float(lyr.get("id_mm", 4.8))))
+                if m3d is not None:
+                    outer = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, od * 0.5, od * 0.5, segs=28)])
+                    inner = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, id_mm * 0.5, id_mm * 0.5, segs=24)])
+                    parts[0]["mesh"].merge(MeshData.from_manifold(m3d.Manifold.extrude(outer - inner, base_t)))
+                else:
+                    # Watertight ring fallback
+                    outer_p = SmoothVectorizer.circle_poly(lx, ly, od * 0.5, od * 0.5, segs=28)
+                    parts[0]["mesh"].merge(MeshData.extrude_poly_fan(outer_p, 0.0, base_t))
+                continue
+
+            if lt in ("hole", "nfc"):
+                if m3d is not None and len(parts[0]["mesh"].verts) > 0 and len(parts[0]["mesh"].tris) > 0:
+                    diam = float(lyr.get("diam", 5.0)) if lt == "hole" else float(lyr.get("custom_diam", 25.6))
+                    depth = (base_t + 4.0) if (lt == "hole" and lyr.get("through", True)) else float(lyr.get("depth", lyr.get("custom_depth", 1.6)))
+                    r = max(1.0, diam * 0.5)
+                    cyl = m3d.Manifold.extrude(m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, r, r, segs=28)]), depth + 1.0)
+                    z_cut0 = -0.5 if (lt == "hole" and lyr.get("through", True)) else max(0.4, base_t - depth)
+                    cyl = cyl.translate([0.0, 0.0, z_cut0])
+                    try:
+                        bm = parts[0]["mesh"]
+                        bm_mf = m3d.Manifold(m3d.Mesh(vert_properties=np.asarray(bm.verts, dtype=np.float32), tri_verts=np.asarray(bm.tris, dtype=np.uint32)))
+                        parts[0]["mesh"] = MeshData.from_manifold(bm_mf - cyl)
+                    except Exception:
+                        pass
+                continue
+
+            if lt in ("icon", "image", "qr", "shape"):
+                cs_list, fb = CustomizerV3Engine._build_layer_cs(lyr, img_c, mono_relief=False, font_cache=font_cache)
+                if m3d is not None and cs_list:
+                    for cs, hx in cs_list:
+                        try:
+                            cs_t = cs.rotate(-rot).translate([lx, ly]) if abs(rot) > 0.1 else cs.translate([lx, ly])
+                            if mode == "cut":
+                                cut_mf = m3d.Manifold.extrude(cs_t, base_t + z_h + 2.0).translate([0.0, 0.0, -0.5])
+                                bm = parts[0]["mesh"]
+                                if len(bm.verts) > 0 and len(bm.tris) > 0:
+                                    bm_mf = m3d.Manifold(m3d.Mesh(vert_properties=np.asarray(bm.verts, dtype=np.float32), tri_verts=np.asarray(bm.tris, dtype=np.uint32)))
+                                    parts[0]["mesh"] = MeshData.from_manifold(bm_mf - cut_mf)
+                            else:
+                                ext_mf = m3d.Manifold.extrude(cs_t, z_h).translate([0.0, 0.0, z_top])
+                                tp = _get_or_add_part(hx, f"Layer_{lt}")
+                                tp["mesh"].merge(MeshData.from_manifold(ext_mf))
+                        except Exception:
+                            pass
+                elif fb is not None:
+                    kind = fb[0]
+                    if kind == "mask":
+                        _, mat, px, hx = fb
+                        md = cls._extrude_qr_exact(mat, z_top, z_top + z_h, px, lx, ly) if lt == "qr" else cls._extrude_mask_centered(mat, z_top, z_top + z_h, px, lx, ly, smooth_vector=True)
+                        tp = _get_or_add_part(hx, f"Layer_{lt}")
+                        tp["mesh"].merge(md)
+                    elif kind == "poly":
+                        _, poly, hx = fb
+                        pt = SmoothVectorizer.transform_polys([poly], dx=lx, dy=ly, rot_deg=rot)[0]
+                        md = MeshData.extrude_poly_fan(pt, z_top, z_top + z_h)
+                        tp = _get_or_add_part(hx, f"Layer_{lt}")
+                        tp["mesh"].merge(md)
+                    elif kind in ("lmap", "image_lmap"):
+                        _, lmap, pal_img, px = fb
+                        for ci, hx in enumerate(pal_img):
+                            sub = (lmap == ci)
+                            if np.any(sub):
+                                md = cls._extrude_mask_centered(sub, z_top, z_top + z_h, px, lx, ly, smooth_vector=False)
+                                tp = _get_or_add_part(hx, f"Image_Color_{ci}")
+                                tp["mesh"].merge(md)
+        return parts, palette
+
+    @staticmethod
+    def compute_layer_swap_guide(parts: Sequence[Dict[str, Any]], layer_h: float = 0.20) -> List[Dict[str, Any]]:
+        """Compute exact single-extruder M600 / filament-swap layer numbers for any built scene."""
+        lh = max(0.08, min(0.40, float(layer_h or 0.20)))
+        events: Dict[int, Dict[str, Any]] = {}
+        for p in parts:
+            if len(p["mesh"].tris) == 0:
+                continue
+            lo, hi = p["mesh"].bounds()
+            z0 = max(0.0, float(lo[2]))
+            lay = max(1, int(round(z0 / lh)) + 1)
+            if lay not in events:
+                events[lay] = {"layer": lay, "z_mm": round(z0, 2), "hex": p.get("hex", "#FFFFFF"), "part": p.get("name", "Part")}
+        return [events[k] for k in sorted(events.keys())]
+
+
 class CustomizerV3Engine:
     NFC_PRESETS: Dict[str, Dict[str, Any]] = {
         "nfc_25_recess": {"diam": 25.6, "depth": 0.8, "embedded": False, "cap": True},
@@ -1555,6 +2695,22 @@ class CustomizerV3Engine:
         layers = scene.get("layers", []) or []
 
         builder = str(base.get("builder", "plaque")).lower()
+        if builder == "spinning_gear":
+            pts, pal, _ = V4ParametricProductBuilders.build_spinning_gear(scene, font_cache=font_cache)
+            return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=float(base.get("t", 2.4)) + float(base.get("gear_h", 4.2)), base_t=float(base.get("t", 2.4)), skip_types=("text",))
+        if builder == "flexi_name":
+            pts, pal, _ = V4ParametricProductBuilders.build_flexi_name(scene, font_cache=font_cache)
+            return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=float(base.get("t", 4.6)), base_t=float(base.get("t", 4.6)), skip_types=("text",))
+        if builder == "dual_illusion":
+            pts, pal, _ = V4ParametricProductBuilders.build_dual_illusion(scene, font_cache=font_cache)
+            return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=float(base.get("t", 4.0)), base_t=float(base.get("t", 4.0)), skip_types=("text",))
+        if builder == "layered_shape":
+            pts, pal, _ = V4ParametricProductBuilders.build_layered_shape(scene, font_cache=font_cache)
+            z_t = float(base.get("t", 2.4)) + float(base.get("mid_h", 1.2))
+            return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=z_t, base_t=float(base.get("t", 2.4)), skip_types=("text",))
+        if builder == "music_plaque":
+            pts, pal, _ = V4ParametricProductBuilders.build_music_plaque(scene, font_cache=font_cache)
+            return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=float(base.get("t", 3.2)), base_t=float(base.get("t", 3.2)), skip_types=("text", "qr", "loop"))
         b_shape = str(base.get("shape", "rounded_rect")).lower()
         bw = max(20.0, min(250.0, float(base.get("w", 80.0))))
         bh = max(20.0, min(250.0, float(base.get("h", 40.0))))
@@ -1577,6 +2733,8 @@ class CustomizerV3Engine:
             base_poly = SmoothVectorizer._chaikin_closed(ff_pts, 2)
         else:
             base_poly = SmoothVectorizer.make_shape_poly(b_shape, bw, bh, cr)
+        if SmoothVectorizer._signed_area(base_poly) < 0.0:
+            base_poly = list(reversed(base_poly))
 
         is_fd = (print_mode == "face_down")
         is_mirror = is_fd or (builder == "rubber_stamp")
@@ -1620,7 +2778,8 @@ class CustomizerV3Engine:
                     if cs_art_pad is not None and not cs_art_pad.is_empty():
                         cs_base = cs_base + cs_art_pad
                     cs_bar = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(bw * 0.94, 4.2, 1.5)])
-                    cs_base = cs_base + cs_bar
+                    cs_spine = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(4.2, bh * 0.92, 1.5)])
+                    cs_base = cs_base + cs_bar + cs_spine
             else:
                 cs_base = m3d.CrossSection([base_poly])
 
@@ -1719,7 +2878,7 @@ class CustomizerV3Engine:
                 mf_cutter = mf_flange + mf_wall + mf_blade
 
                 # Matching Fondant Embosser Stamp placed side-by-side
-                stamp_x = span_x + 14.0
+                stamp_x = max(bw, span_x) + 14.0
                 cs_stamp = SmoothVectorizer.cs_offset(cs_base, -1.6) or cs_base
                 mf_stamp = cs_stamp.extrude(2.8)
                 # Ergonomic rear handle knob on bottom? Print stamp face-up with handle on top or face-up stamp!
@@ -1774,7 +2933,7 @@ class CustomizerV3Engine:
                 mf_shell = mf_shell - usb_cut
 
                 # Separate Snap-Fit Translucent Diffuser Lid + Multicolor Artwork side-by-side
-                lid_x = span_x + 14.0
+                lid_x = max(bw, span_x) + 14.0
                 cs_lid = SmoothVectorizer.cs_offset(cs_base, -(wall_t + 0.20)) or cs_base
                 lid_t = 1.6
                 mf_lid = cs_lid.extrude(lid_t)
@@ -1841,7 +3000,7 @@ class CustomizerV3Engine:
                 if cs_in is not None and not cs_in.is_empty():
                     mf_box = mf_box - cs_in.extrude(box_depth).translate((0.0, 0.0, 2.4))
                 # Snap-fit Custom Lid with artwork placed side-by-side
-                lid_x = span_x + 14.0
+                lid_x = max(bw, span_x) + 14.0
                 lid_t = max(2.4, min(4.0, bt))
                 mf_lid = cs_base.extrude(lid_t)
                 cs_lip_o = SmoothVectorizer.cs_offset(cs_base, -(wall_t + 0.25))
@@ -2015,8 +3174,11 @@ class CustomizerV3Engine:
             if rim_on and not is_fd and builder == "plaque":
                 cs_in = SmoothVectorizer.cs_offset(cs_base, -2.6)
                 if cs_in is not None and not cs_in.is_empty():
-                    mf_rim = (cs_base - cs_in).extrude(rim_h + 0.1).translate((0.0, 0.0, eff_bt - 0.1))
-                    mf_base = mf_base + mf_rim
+                    cs_rim = cs_base - cs_in
+                    if not cs_rim.is_empty():
+                        mf_rim = cs_rim.extrude(rim_h + 0.1).translate((0.0, 0.0, eff_bt - 0.1))
+                        if not mf_rim.is_empty():
+                            mf_base = mf_base + mf_rim
 
             # Optional Bookmark Page Clip U-slot cut directly through plaque
             if accessory == "bookmark_clip" and builder == "plaque":
@@ -2031,16 +3193,22 @@ class CustomizerV3Engine:
             if accessory == "cake_stake":
                 st_h, st_w = 52.0, 5.4
                 xs_st = [cx_b - span_x * 0.20, cx_b + span_x * 0.20] if span_x >= 72.0 else [cx_b]
-                stake_top_y = (min_y_b + 8.0) if b_shape in ("wreath_circle", "wreath_hex") else cy_b
+                stake_top_y = (min_y_b + max(9.5, min(bw, bh) * 0.095)) if b_shape in ("wreath_circle", "wreath_hex") else cy_b
                 for sx in xs_st:
                     stake_poly = [
                         (sx - st_w * 0.5, stake_top_y),
-                        (sx + st_w * 0.5, stake_top_y),
-                        (sx + st_w * 0.38, min_y_b - st_h + 9.0),
-                        (sx, min_y_b - st_h),
                         (sx - st_w * 0.38, min_y_b - st_h + 9.0),
+                        (sx, min_y_b - st_h),
+                        (sx + st_w * 0.38, min_y_b - st_h + 9.0),
+                        (sx + st_w * 0.5, stake_top_y),
                     ]
-                    mf_base = mf_base + m3d.CrossSection([stake_poly]).extrude(min(eff_bt, 3.0))
+                    if SmoothVectorizer._signed_area(stake_poly) < 0.0:
+                        stake_poly.reverse()
+                    cs_st = m3d.CrossSection([stake_poly])
+                    if not cs_st.is_empty():
+                        mf_st = cs_st.extrude(min(eff_bt, 3.0))
+                        if not mf_st.is_empty():
+                            mf_base = mf_base + mf_st
 
             color_mfs: Dict[str, List[Any]] = collections.defaultdict(list)
             flush_cutters: List[Any] = []
@@ -2230,6 +3398,20 @@ class CustomizerV3Engine:
         if builder in ("cookie_cutter", "paper_embosser", "lightbox", "box_case"):
             shifted = [(p[0] + bw + 14.0, p[1]) for p in base_poly]
             parts.append({"name": f"Companion_{builder}", "mesh": MeshData.extrude_poly_fan(shifted, 0.0, 2.8), "hex": b_col, "color_idx": 0})
+        if accessory == "cake_stake":
+            st_h, st_w = 52.0, 5.4
+            min_y_fb = min(p[1] for p in base_poly)
+            xs_fb = [-bw * 0.20, bw * 0.20] if bw >= 72.0 else [0.0]
+            top_y_fb = (min_y_fb + max(9.5, min(bw, bh) * 0.095)) if b_shape in ("wreath_circle", "wreath_hex") else 0.0
+            for idx_st, sx in enumerate(xs_fb):
+                st_poly = [
+                    (sx - st_w * 0.5, top_y_fb),
+                    (sx - st_w * 0.38, min_y_fb - st_h + 9.0),
+                    (sx, min_y_fb - st_h),
+                    (sx + st_w * 0.38, min_y_fb - st_h + 9.0),
+                    (sx + st_w * 0.5, top_y_fb),
+                ]
+                parts.append({"name": f"Cake_Stake_{idx_st+1}", "mesh": MeshData.extrude_poly_fan(st_poly, 0.0, min(eff_bt, 3.0)), "hex": b_col, "color_idx": 0})
         for lyr in layers:
             if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc", "hole"):
                 continue
@@ -2291,7 +3473,7 @@ class CustomizerV3Engine:
                 if s:
                     a, b = (s.split("|", 1) if "|" in s else (s, ""))
                     clean_rows.append({"name": a.strip(), "qr": b.strip()})
-            if len(clean_rows) >= 30:
+            if len(clean_rows) >= 60:
                 break
         if not clean_rows:
             clean_rows = [{"name": "ORCA", "qr": ""}]
@@ -2493,10 +3675,19 @@ class CustomizerV3Engine:
                 '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
                 '</Relationships>')
         buf = io.BytesIO()
+        model_xml_str = "\n".join(xml)
+        if _lxml_et is not None:
+            try:
+                _root = _lxml_et.fromstring(model_xml_str.encode("utf-8"))
+                model_xml_bytes = _lxml_et.tostring(_root, xml_declaration=True, encoding="UTF-8")
+            except Exception:
+                model_xml_bytes = model_xml_str.encode("utf-8")
+        else:
+            model_xml_bytes = model_xml_str.encode("utf-8")
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct)
             zf.writestr("_rels/.rels", rels)
-            zf.writestr("3D/3dmodel.model", "\n".join(xml))
+            zf.writestr("3D/3dmodel.model", model_xml_bytes)
             zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
         return buf.getvalue()
 
@@ -2733,7 +3924,13 @@ class CustomizerV3Controller:
             if act == "preview_3d":
                 t0 = time.perf_counter()
                 scene = data.get("scene", {}) or {}
-                parts, pal = CustomizerV3Engine.build_scene(scene, cls._image_cache, cls._font_cache)
+                b_kind = str((scene.get("base") or {}).get("builder", "plaque")).lower()
+                extra_meta: Dict[str, Any] = {}
+                if b_kind == "spinning_gear":
+                    parts, pal, extra_meta = V4ParametricProductBuilders.build_spinning_gear(scene, font_cache=cls._font_cache)
+                else:
+                    parts, pal = CustomizerV3Engine.build_scene(scene, cls._image_cache, cls._font_cache)
+                swaps = V4ParametricProductBuilders.compute_layer_swap_guide(parts, layer_h=float((scene.get("base") or {}).get("layer_h", 0.20)))
                 bundles = []
                 min_b = [1e9, 1e9, 1e9]
                 max_b = [-1e9, -1e9, -1e9]
@@ -2742,9 +3939,10 @@ class CustomizerV3Controller:
                 for p in parts:
                     tot_tris += len(p["mesh"].tris)
                     open_e += p["mesh"].count_open_edges()
-                    bd = p["mesh"].to_preview_bundle(max_tris=900)
+                    bd = p["mesh"].to_preview_bundle(max_tris=35000)
                     bd["name"] = p["name"]
                     bd["hex"] = p["hex"]
+                    bd["anim"] = p.get("anim", "static")
                     bundles.append(bd)
                     if len(p["mesh"].verts) > 0:
                         lo, hi = p["mesh"].bounds()
@@ -2757,6 +3955,7 @@ class CustomizerV3Controller:
                     "type": "preview_3d_ready", "ok": True,
                     "parts": bundles, "bounds": {"min": min_b, "max": max_b},
                     "total_tris": tot_tris, "open_edges": open_e,
+                    "layer_swaps": swaps, "meta": extra_meta,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 }
                 post_fn(resp)
@@ -2777,7 +3976,7 @@ class CustomizerV3Controller:
                 slug = str(scene.get("title", "batch_v35")).strip().lower().replace(" ", "_") or "batch_v35"
                 resp = {
                     "type": "export_ready", "ok": True,
-                    "filename": f"orca_{slug}_batch_{min(30, max(1, len(raw_rows)))}.3mf",
+                    "filename": f"orca_{slug}_batch_{min(60, max(1, len(raw_rows)))}.3mf",
                     "mime": "model/3mf",
                     "b64": base64.b64encode(raw).decode("ascii"),
                     "parts_count": pcnt, "total_tris": tot_tris, "open_edges": open_e,
@@ -2847,6 +4046,7 @@ input[type="color"]{width:100%;height:26px;border:1px solid #334155 !important;b
 .rail{background:#111827 !important;border-right:1px solid #1f2937;padding:8px 6px;display:flex;flex-direction:column;gap:5px;overflow-y:auto;}
 .rail-lbl{font-size:9.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.5px;padding:2px 4px;margin-top:2px;}
 .addbtn{width:100%;text-align:left;padding:7px 8px;border-radius:7px;background:#162033 !important;color:#e2e8f0 !important;border:1px solid #1f2937 !important;font-size:11.5px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;}
+.addbtn:disabled{opacity:0.32 !important;cursor:not-allowed !important;filter:grayscale(0.8);pointer-events:none;}
 .addbtn:hover{border-color:#38bdf8 !important;background:#1e3a5f !important;color:#fff !important;}
 .stage-wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;background:#090f1d !important;position:relative;padding:10px;overflow:hidden;}
 .stage-hud{position:absolute;top:8px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:center;pointer-events:none;font-size:10.5px;color:#94a3b8;}
@@ -2881,12 +4081,49 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
 .proj-row{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;background:#0f172a;border:1px solid #1f2937;border-radius:6px;font-size:11px;}
 .toast{position:fixed;top:54px;right:18px;z-index:60;background:#052e16ee;border:1.5px solid #22c55e;color:#dcfce7;border-radius:10px;padding:10px 14px;box-shadow:0 12px 30px rgba(0,0,0,0.55);display:none;align-items:center;gap:10px;max-width:420px;font-size:12px;}
 .toast.show{display:flex;}
+
+/* Adaptive Light Mode (follows OrcaSlicer / OS theme automatically or via Auto/Light/Dark switch) */
+html[data-theme="light"], html[data-theme="light"] body { background:#f1f5f9 !important; color:#0f172a !important; }
+html[data-theme="light"] .topbar, html[data-theme="light"] .botbar, html[data-theme="light"] .rail, html[data-theme="light"] .insp, html[data-theme="light"] .modal { background:#ffffff !important; border-color:#cbd5e1 !important; color:#0f172a !important; }
+html[data-theme="light"] .recipes, html[data-theme="light"] .layers-box { background:#f8fafc !important; border-color:#cbd5e1 !important; }
+html[data-theme="light"] .stage-wrap { background:#e2e8f0 !important; }
+html[data-theme="light"] canvas#stage, html[data-theme="light"] canvas#stage3d { background:#f8fafc !important; border-color:#cbd5e1 !important; box-shadow:0 6px 20px rgba(15,23,42,.10) !important; }
+html[data-theme="light"] .tbtn, html[data-theme="light"] .addbtn, html[data-theme="light"] .recbtn, html[data-theme="light"] .litem, html[data-theme="light"] .proj-row { background:#f8fafc !important; color:#0f172a !important; border-color:#cbd5e1 !important; }
+html[data-theme="light"] .tbtn:hover, html[data-theme="light"] .addbtn:hover, html[data-theme="light"] .recbtn:hover { background:#e0f2fe !important; border-color:#0284c7 !important; color:#0369a1 !important; }
+html[data-theme="light"] .tbtn.active, html[data-theme="light"] .tbtn.pri { background:#0284c7 !important; border-color:#0284c7 !important; color:#ffffff !important; }
+html[data-theme="light"] select, html[data-theme="light"] input[type="text"], html[data-theme="light"] input[type="number"], html[data-theme="light"] textarea { background:#ffffff !important; color:#0f172a !important; border-color:#cbd5e1 !important; }
+html[data-theme="light"] select option { background:#ffffff !important; color:#0f172a !important; }
+html[data-theme="light"] .brand, html[data-theme="light"] .sec-h { color:#0284c7 !important; border-color:#cbd5e1 !important; }
+html[data-theme="light"] .fld label, html[data-theme="light"] .rail-lbl, html[data-theme="light"] .stage-hud { color:#475569 !important; }
+html[data-theme="light"] .chk { color:#0f172a !important; }
+html[data-theme="light"] .stage-hud span, html[data-theme="light"] .bar3d, html[data-theme="light"] .status { background:#ffffffec !important; border-color:#cbd5e1 !important; color:#334155 !important; }
+html[data-theme="light"] .status.ok { background:#dcfce7 !important; color:#166534 !important; border-color:#86efac !important; }
+html[data-theme="light"] .status.err { background:#fee2e2 !important; color:#991b1b !important; border-color:#fca5a5 !important; }
+.wt-badge{font-size:10px;padding:2px 7px;border-radius:99px;background:#052e16;color:#4ade80;border:1px solid #16a34a;font-weight:700;white-space:nowrap;}
+html[data-theme="light"] .wt-badge{background:#dcfce7;color:#166534;border-color:#22c55e;}
+.gal-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px;max-height:60vh;overflow-y:auto;padding-right:2px;}
+.gal-card{padding:9px 10px;border-radius:8px;background:#162033;border:1px solid #334155;cursor:pointer;display:flex;flex-direction:column;gap:4px;text-align:left;transition:border-color .15s;}
+.gal-card:hover{border-color:#38bdf8;background:#1e3a5f;}
+html[data-theme="light"] .gal-card{background:#f8fafc;border-color:#cbd5e1;color:#0f172a;}
+html[data-theme="light"] .gal-card:hover{background:#e0f2fe;border-color:#0284c7;}
+.gal-tag{font-size:9px;font-weight:800;text-transform:uppercase;color:#38bdf8;letter-spacing:.4px;}
+html[data-theme="light"] .gal-tag{color:#0284c7;}
+.swap-strip{font-size:10px;padding:4px 8px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#cbd5e1;display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;color:#334155;}
 </style></head>
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v3.5.0 · 3D Pro Studio</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v4.0.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
+            <optgroup label="Viral Parametric 3D Products (v4.0)">
+        <option value="spinning_gear">Spinning Gear Name Keychain (V-Groove PIP)</option>
+        <option value="flexi_name">Flexi Articulated Name Keychain (PIP)</option>
+        <option value="dual_illusion">Dual Name Illusion (Flip Ambigram 3D)</option>
+        <option value="layered_flower">Layered Flower Name Keychain (3-Color)</option>
+        <option value="layered_jersey">Layered Sports Jersey Keychain (3-Color)</option>
+        <option value="music_plaque">Music / Wi-Fi QR Player Plaque</option>
+      </optgroup>
       <optgroup label="Keychains, Beads &amp; Tags">
         <option value="keychain">Keychain / Name Tag</option>
         <option value="pet_tag">Pet Tag (Dog Bone)</option>
@@ -2919,17 +4156,19 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
         <option value="rubber_stamp">Rubber / TPU Stamp (Mirrored)</option>
       </optgroup>
     </select>
-    <div class="view-sw">
-      <button type="button" class="tbtn active" id="btnView2D">2D Editor</button>
-      <button type="button" class="tbtn" id="btnView3D">3D Preview</button>
+    <div class="view-sw" style="display:none;">
+      <button type="button" class="tbtn" id="btnView2D">2D Editor</button>
+      <button type="button" class="tbtn active" id="btnView3D">3D Studio</button>
     </div>
     <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
     <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
     <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap">Snap</button>
     <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View">Front</button>
     <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON">Projects</button>
-    <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator (Auto-Nest)">Batch</button>
+    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (26)">Gallery (26)</button>
+    <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator up to 60 items (Auto-Nest)">Batch (60)</button>
     <div style="flex:1;"></div>
+    <select id="themeSel" title="Theme" style="width:74px;"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
     <select id="langSel" style="width:62px;">
       <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
       <option value="de">DE</option><option value="fr">FR</option><option value="zh">ZH</option><option value="ja">JA</option>
@@ -2937,10 +4176,12 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
   </div>
   <div class="recipes">
     <span class="rec-lbl">1-Click Recipes:</span>
-    <button type="button" class="recbtn" data-recipe="cafe_qr">Cafe Wi-Fi QR Stand</button>
-    <button type="button" class="recbtn" data-recipe="kc_bubble">Puffy Name Keychain</button>
-    <button type="button" class="recbtn" data-recipe="cake_topper">Birthday Cake Topper</button>
-    <button type="button" class="recbtn" data-recipe="coaster">4-Coaster Stacker</button>
+    <button type="button" class="recbtn" data-recipe="spinning_gear">Spinning Gear Keychain</button>
+    <button type="button" class="recbtn" data-recipe="flexi_name">Flexi Name Keychain</button>
+    <button type="button" class="recbtn" data-recipe="dual_illusion">Dual Name Illusion</button>
+    <button type="button" class="recbtn" data-recipe="layered_flower">Flower Name Keychain</button>
+    <button type="button" class="recbtn" data-recipe="music_plaque">Music / Wi-Fi Plaque</button>
+    <button type="button" class="recbtn" data-recipe="cafe_qr">Cafe QR Stand</button>
     <button type="button" class="recbtn" data-recipe="lightbox">LED Lightbox</button>
   </div>
 
@@ -2969,17 +4210,25 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
         <span id="hudInfo">Click to select · Drag to move · Corner to resize · Top dot to rotate</span>
         <span id="hudDim">68 × 32 × 3.0 mm</span>
       </div>
-      <div class="bar3d" id="bar3d">
-        <button type="button" class="tbtn active" data-cam="orbit">Orbit</button>
+      <div class="bar3d show" id="bar3d">
+        <button type="button" class="tbtn active" id="btnToolMove3D" title="Click element to move/resize/rotate in 3D; drag empty space to orbit">Move 3D</button>
+        <button type="button" class="tbtn" id="btnToolOrbit3D" title="Orbit camera anywhere without moving elements">Orbit Only</button>
+        <span style="width:1px;height:16px;background:rgba(148,163,184,0.35);margin:0 2px;"></span>
+        <button type="button" class="tbtn active" data-cam="orbit">3/4 View</button>
         <button type="button" class="tbtn" data-cam="top">Top</button>
         <button type="button" class="tbtn" data-cam="front">Front</button>
         <button type="button" class="tbtn" data-cam="bottom">Bottom PEI</button>
         <span style="font-size:10.5px;color:#94a3b8;margin-left:4px;">Explode Z:</span>
-        <input type="range" id="explodeZ" min="0" max="12" step="0.5" value="0" style="width:85px;">
+        <input type="range" id="explodeZ" min="0" max="12" step="0.5" value="0" style="width:80px;">
         <button type="button" class="tbtn" id="btnRef3D">Refresh 3D</button>
+        <button type="button" class="tbtn" id="btnSpinGears" style="display:none;">Spin Gears</button>
+        <button type="button" class="tbtn" id="btnFlip45" style="display:none;">Flip +/-45°</button>
       </div>
-      <canvas id="stage" width="580" height="370"></canvas>
-      <canvas id="stage3d" width="640" height="390" style="display:none;background:#0b1120;border:1px solid #1f2937;border-radius:10px;max-width:100%;max-height:calc(100vh - 150px);cursor:grab;"></canvas>
+      <canvas id="stage" width="1" height="1" style="display:none;"></canvas>
+      <div class="stage3d-box" style="position:relative;display:inline-block;max-width:100%;line-height:0;">
+        <canvas id="stage3d" width="840" height="520" style="display:block;background:#0b1120;border:1px solid #1f2937;border-radius:10px;max-width:100%;max-height:calc(100vh - 155px);cursor:grab;touch-action:none;"></canvas>
+        <canvas id="stage3dOverlay" width="840" height="520" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:10px;"></canvas>
+      </div>
     </div>
 
     <div class="insp">
@@ -2999,6 +4248,23 @@ canvas#stage{background:#0b1120;border:1px solid #1f2937;border-radius:10px;box-
   </div>
 </div>
 
+<div class="modal-bg" id="galleryModal">
+  <div class="modal" style="max-width:740px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:13.5px;color:#38bdf8;">Orca Customizer Studio v4.0 · Unified Template Gallery (26)</strong>
+      <button type="button" class="tbtn" id="btnCloseGal">✕</button>
+    </div>
+    <div style="display:flex;gap:5px;flex-wrap:wrap;" id="galCatBar">
+      <button type="button" class="tbtn active" data-gcat="all">All (26)</button>
+      <button type="button" class="tbtn" data-gcat="viral">Fidget &amp; Mechanical</button>
+      <button type="button" class="tbtn" data-gcat="keychain">Keychains &amp; Tags</button>
+      <button type="button" class="tbtn" data-gcat="signs">Signs &amp; QR</button>
+      <button type="button" class="tbtn" data-gcat="boxes">Lightboxes &amp; Boxes</button>
+      <button type="button" class="tbtn" data-gcat="stamps">Stamps &amp; Cutters</button>
+    </div>
+    <div class="gal-grid" id="galGrid"></div>
+  </div>
+</div>
 <div class="toast" id="toastBanner">
   <span style="font-size:18px;">✅</span>
   <div style="flex:1;line-height:1.35;" id="toastText">Exported!</div>
@@ -3091,9 +4357,14 @@ let activeGuides = {x:false, y:false};
 let pendingImgTargetId = null;
 let drawFreeMode = false;
 let freeStroke = [];
-let viewMode = "2d";
+let viewMode = "3d";
+let tool3dMode = "move"; // "move" | "orbit"
+let hover3dId = null;
+let _camProj = null;
+let _live3dTimer = null;
+function schedule3DRebuild(ms){ clearTimeout(_live3dTimer); _live3dTimer = setTimeout(() => request3DPreview(), ms == null ? 150 : ms); }
 let preview3dData = null;
-let cam3d = {yaw: -0.62, pitch: 0.58, zoom: 1.0, explode: 0.0};
+let cam3d = {yaw: -0.28, pitch: 0.92, zoom: 1.0, explode: 0.0};
 let customFonts = {}; // font_id -> {name, cssFamily}
 let pendingFontTargetId = null;
 
@@ -3265,6 +4536,51 @@ function makeTemplate(key){
       layers:[
         {id:mkId(),type:"icon",x:0,y:10,w:18,h:18,rot:0,z_h:0.6,color:"#F59E0B",mode:"flush",icon:"star"},
         {id:mkId(),type:"text",x:0,y:-10,w:68,h:14,rot:0,z_h:0.6,color:"#38BDF8",mode:"flush",text:"MY TOOLS",font:"sans",bold:true,italic:false},
+      ]
+    },
+    spinning_gear: {
+      title:"spinning_gear_keychain",
+      base:{builder:"spinning_gear",shape:"rounded_rect",w:130,h:24,t:2.4,gear_teeth:12,gear_mod:1.65,hub_clearance:0.30,gear_h:4.2,gear_color:"#F59E0B",print_mode:"raised",color:"#7C3AED",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:0,w:96,h:14,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"ARTHUR",font:"impact",bold:true,italic:false},
+      ]
+    },
+    flexi_name: {
+      title:"flexi_name_keychain",
+      base:{builder:"flexi_name",shape:"rounded_rect",w:110,h:22,t:4.6,tile_w:16.0,tile_h:18.0,hub_clearance:0.35,print_mode:"raised",color:"#0EA5E9",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:0,w:88,h:14,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"ORCA",font:"impact",bold:true,italic:false},
+      ]
+    },
+    dual_illusion: {
+      title:"dual_name_illusion",
+      base:{builder:"dual_illusion",shape:"rounded_rect",w:100,h:38,t:4.0,cell_mm:18.0,letter_h_3d:22.0,text_b:"LIFE",print_mode:"raised",color:"#0F172A",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:0,w:84,h:16,rot:0,z_h:1.2,color:"#F59E0B",mode:"raise",text:"LOVE",font:"impact",bold:true,italic:false},
+      ]
+    },
+    layered_flower: {
+      title:"layered_flower_keychain",
+      base:{builder:"layered_shape",shape:"flower",w:64,h:52,t:2.4,mid_h:1.2,rim_w:2.8,mid_color:"#FDF2F8",print_mode:"raised",color:"#EC4899",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:0,w:42,h:14,rot:0,z_h:1.0,color:"#831843",mode:"raise",text:"SOPHIA",font:"impact",bold:true,italic:false},
+      ]
+    },
+    layered_jersey: {
+      title:"layered_jersey_keychain",
+      base:{builder:"layered_shape",shape:"jersey",w:56,h:58,t:2.4,mid_h:1.2,rim_w:2.6,mid_color:"#FEF08A",print_mode:"raised",color:"#16A34A",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:0,w:34,h:18,rot:0,z_h:1.0,color:"#1E3A8A",mode:"raise",text:"10",font:"impact",bold:true,italic:false},
+      ]
+    },
+    music_plaque: {
+      title:"music_qr_plaque",
+      base:{builder:"music_plaque",shape:"rounded_rect",w:86,h:118,t:3.2,pad_color:"#FFFFFF",accent_color:"#22C55E",print_mode:"raised",color:"#0F172A",accessory:"stand"},
+      layers:[
+        {id:mkId(),type:"qr",x:0,y:24,w:52,h:52,rot:0,z_h:1.0,color:"#0F172A",mode:"raise",qr_text:"https://orcaslicer.com"},
+        {id:mkId(),type:"text",x:0,y:-11,w:68,h:9.5,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"OUR SONG",font:"impact",bold:true,italic:false},
+        {id:mkId(),type:"text",x:0,y:-21,w:58,h:6.0,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"SEVENLABS 3D",font:"sans",bold:true,italic:false},
+        {id:mkId(),type:"shape",shape:"player_bar",x:0,y:-39,w:66,h:20,rot:0,z_h:1.0,color:"#22C55E",mode:"raise"},
       ]
     },
     blank: {
@@ -3523,499 +4839,7 @@ function traceShapePath(ctx, shape, w, h, cr){
   }
 }
 
-function drawStage(){
-  const cv = document.getElementById("stage");
-  const ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height;
-  const s = getScale();
-  ctx.clearRect(0, 0, W, H);
-
-  // Subtle build-plate grid (10mm pitch)
-  const step = Math.max(12, 10 * s);
-  ctx.strokeStyle = "rgba(148,163,184,0.08)"; ctx.lineWidth = 1;
-  for (let x = (W*0.5) % step; x < W; x += step){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
-  for (let y = (H*0.5) % step; y < H; y += step){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
-
-  // Magnetic center snap guides
-  if (activeGuides.x){ ctx.strokeStyle = "#22d3ee"; ctx.setLineDash([4,3]); ctx.beginPath(); ctx.moveTo(W*0.5, 0); ctx.lineTo(W*0.5, H); ctx.stroke(); ctx.setLineDash([]); }
-  if (activeGuides.y){ ctx.strokeStyle = "#22d3ee"; ctx.setLineDash([4,3]); ctx.beginPath(); ctx.moveTo(0, H*0.5); ctx.lineTo(W, H*0.5); ctx.stroke(); ctx.setLineDash([]); }
-
-  const b = scene.base;
-  const bwPx = b.w * s, bhPx = b.h * s;
-
-  // Draw external Keychain Loops first (behind/fused with base)
-  scene.layers.filter(l => !l.hidden && l.type === "loop").forEach(l => {
-    const p = mmToPx(l.x, l.y);
-    const or = (l.od || 10.4) * 0.5 * s, ir = (l.id_mm || 4.8) * 0.5 * s;
-    ctx.save();
-    ctx.beginPath(); ctx.arc(p.x, p.y, or, 0, Math.PI * 2);
-    ctx.fillStyle = b.color; ctx.fill(); ctx.strokeStyle = l.id === selId ? "#38bdf8" : "#64748b"; ctx.lineWidth = 2; ctx.stroke();
-    ctx.beginPath(); ctx.arc(p.x, p.y, ir, 0, Math.PI * 2);
-    ctx.fillStyle = "#0b1120"; ctx.fill(); ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.2; ctx.stroke();
-    ctx.restore();
-  });
-
-  // Draw Cake Topper Stakes emerging seamlessly from center behind ANY base shape!
-  if (b.accessory === "cake_stake") {
-    ctx.save();
-    ctx.fillStyle = b.color; ctx.strokeStyle = "#64748b"; ctx.lineWidth = 1.2;
-    const xs = b.w >= 72 ? [-b.w * 0.20, b.w * 0.20] : [0];
-    xs.forEach(sx => {
-      const pTop = mmToPx(sx, 0);
-      const pBot = mmToPx(sx, -b.h * 0.5 - 26);
-      const stW = 5.4 * s;
-      ctx.beginPath();
-      ctx.moveTo(pTop.x - stW * 0.5, pTop.y);
-      ctx.lineTo(pTop.x + stW * 0.5, pTop.y);
-      ctx.lineTo(pBot.x + stW * 0.35, pBot.y - 6 * s);
-      ctx.lineTo(pBot.x, pBot.y);
-      ctx.lineTo(pBot.x - stW * 0.35, pBot.y - 6 * s);
-      ctx.closePath();
-      ctx.fill(); ctx.stroke();
-    });
-    ctx.restore();
-  }
-
-  const mono = isMonoKit();
-  const cxStage = getCenterX();
-
-  // Draw 3D Base Shape (Left / Main Editable Part)
-  ctx.save();
-  ctx.translate(cxStage, H * 0.5);
-  ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 14;
-  if (b.shape === "auto_contour") {
-    traceShapePath(ctx, "rounded_rect", bwPx, bhPx, 12 * s);
-    ctx.fillStyle = mono ? "#1e293b" : b.color; ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = "rgba(56,189,248,0.75)"; ctx.lineWidth = 1.8; ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
-  } else {
-    traceShapePath(ctx, b.shape, bwPx, bhPx, (b.corner_r || 6) * s);
-    ctx.fillStyle = mono ? "#1e293b" : b.color; ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = mono ? "#94a3b8" : (backView ? "#f59e0b" : "#64748b"); ctx.lineWidth = 2; ctx.stroke();
-  }
-  if (b.shape === "wreath_circle" || b.shape === "wreath_hex") {
-    ctx.save();
-    traceShapePath(ctx, b.shape, bwPx * 0.78, bhPx * 0.78, (b.corner_r || 6) * s * 0.78);
-    ctx.fillStyle = "#0b1120"; ctx.fill();
-    ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.2; ctx.stroke();
-    // Draw horizontal connecting bridge bar so user sees how inner text attaches to the hoop
-    ctx.fillStyle = b.color;
-    ctx.fillRect(-bwPx * 0.47, -2.2 * s, bwPx * 0.94, 4.4 * s);
-    ctx.restore();
-  }
-  if (b.builder === "cookie_cutter") {
-    ctx.save();
-    traceShapePath(ctx, b.shape, bwPx + 7 * s, bhPx + 7 * s, (b.corner_r || 6) * s + 3);
-    ctx.strokeStyle = "rgba(236,72,153,0.75)"; ctx.lineWidth = 1.6; ctx.setLineDash([5, 3]); ctx.stroke();
-    traceShapePath(ctx, b.shape, Math.max(10, bwPx - 4 * s), Math.max(10, bhPx - 4 * s), Math.max(1, (b.corner_r || 6) * s - 2));
-    ctx.strokeStyle = "rgba(255,255,255,0.45)"; ctx.lineWidth = 1.2; ctx.setLineDash([]); ctx.stroke();
-    ctx.restore();
-  }
-  if (b.builder === "lightbox" || b.builder === "box_case") {
-    ctx.save();
-    traceShapePath(ctx, b.shape, Math.max(10, bwPx - 5 * s), Math.max(10, bhPx - 5 * s), Math.max(1, (b.corner_r || 6) * s - 2));
-    ctx.strokeStyle = b.builder === "lightbox" ? "rgba(250,204,21,0.55)" : "rgba(56,189,248,0.55)";
-    ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.stroke();
-    if (b.builder === "lightbox") {
-      // Rear USB cable exit notch cue at bottom center
-      ctx.setLineDash([]); ctx.fillStyle = "#facc15";
-      ctx.fillRect(-5 * s, bhPx * 0.5 - 2.5, 10 * s, 5);
-    }
-    ctx.restore();
-  }
-  if (b.builder === "bubble_puffy") {
-    ctx.save();
-    ctx.fillStyle = "rgba(255,255,255,0.22)";
-    ctx.font = "bold 9px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
-    ctx.fillText("SMOOTH 3D PILLOW DOME (BASE + LETTERS)", 0, bhPx * 0.5 + 8);
-    ctx.restore();
-  }
-  if (b.builder === "standup_3d") {
-    ctx.save();
-    const fw = bwPx * 0.96, fh = 5.5 * s;
-    ctx.fillStyle = b.color; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(-fw * 0.5, bhPx * 0.5 - fh * 0.4, fw, fh, 2 * s); else ctx.rect(-fw * 0.5, bhPx * 0.5 - fh * 0.4, fw, fh);
-    ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#38bdf8"; ctx.font = "bold 9px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
-    ctx.fillText("STAND-UP 3D BASE (" + b.t + " mm DEEP)", 0, bhPx * 0.5 + fh + 4);
-    ctx.restore();
-  }
-  if (b.builder === "paracord_beads") {
-    ctx.save();
-    let txt = "ORCA", tcol = "#38BDF8";
-    const tl = scene.layers.find(x => !x.hidden && x.type === "text" && (x.text || "").trim());
-    if (tl) { txt = tl.text.trim().slice(0, 10); tcol = tl.color || "#38BDF8"; }
-    const chars = txt.split("").filter(c => c.trim());
-    const n = Math.max(1, chars.length);
-    const bs = 14 * s, gap = 3.5 * s, totW = n * bs + (n - 1) * gap;
-    ctx.fillStyle = "#0b1120";
-    ctx.fillRect(-bwPx * 0.65, -bhPx * 0.65, bwPx * 1.3, bhPx * 1.3);
-    ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 3.2; ctx.setLineDash([6, 4]);
-    ctx.beginPath(); ctx.moveTo(-totW * 0.5 - 18 * s, 0); ctx.lineTo(totW * 0.5 + 18 * s, 0); ctx.stroke();
-    ctx.setLineDash([]);
-    for (let i = 0; i < n; i++) {
-      const bx = -totW * 0.5 + i * (bs + gap);
-      ctx.fillStyle = b.color; ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(bx, -bs * 0.5, bs, bs, 2.6 * s); else ctx.rect(bx, -bs * 0.5, bs, bs);
-      ctx.fill(); ctx.stroke();
-      ctx.fillStyle = tcol; ctx.font = "900 " + Math.round(bs * 0.58) + "px Arial,sans-serif";
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(chars[i] || "A", bx + bs * 0.5, 1);
-    }
-    ctx.fillStyle = "#f59e0b"; ctx.font = "bold 9px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
-    ctx.fillText(n + " PARACORD BEADS · Ø4.5mm THROUGH-HOLE", 0, bs * 0.5 + 8);
-    ctx.restore();
-  }
-  if (b.builder === "cafe_caddy") {
-    ctx.save();
-    const cw = bwPx, ch = 28 * s, cy = bhPx * 0.5 + 10 * s;
-    ctx.fillStyle = b.color; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(-cw * 0.5, cy, cw, ch, 4 * s); else ctx.rect(-cw * 0.5, cy, cw, ch);
-    ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#0b1120";
-    ctx.fillRect(-cw * 0.45, cy + 3 * s, cw * 0.90, ch * 0.36);
-    ctx.fillRect(-cw * 0.45, cy + ch * 0.52, cw * 0.90, ch * 0.36);
-    ctx.fillStyle = "#38bdf8"; ctx.font = "bold 9px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
-    ctx.fillText("+ NAPKIN & SUGAR CADDY (" + (b.box_depth || 68) + " mm DEEP)", 0, cy + ch + 4);
-    ctx.restore();
-  }
-  // Visual preview of Bookmark Page Clip U-slot directly on the plaque
-  if (b.accessory === "bookmark_clip" && b.builder === "plaque") {
-    ctx.save();
-    const cw = Math.min(b.w * 0.48, 22) * s;
-    const ch = Math.min(b.h * 0.55, 42) * s;
-    const slotW = Math.max(2.0, 1.8 * s);
-    const cySlot = bhPx * 0.5 - ch * 0.5 - 8 * s;
-    ctx.strokeStyle = "#0b1120";
-    ctx.lineWidth = slotW;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.beginPath();
-    ctx.moveTo(-cw * 0.5, cySlot - ch * 0.45);
-    ctx.lineTo(-cw * 0.5, cySlot + ch * 0.35);
-    ctx.quadraticCurveTo(-cw * 0.5, cySlot + ch * 0.5, -cw * 0.3, cySlot + ch * 0.5);
-    ctx.lineTo(cw * 0.3, cySlot + ch * 0.5);
-    ctx.quadraticCurveTo(cw * 0.5, cySlot + ch * 0.5, cw * 0.5, cySlot + ch * 0.35);
-    ctx.lineTo(cw * 0.5, cySlot - ch * 0.45);
-    ctx.stroke();
-    ctx.strokeStyle = "rgba(56,189,248,0.65)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.restore();
-  }
-  // Visual preview of Companion Display Stand Foot / Business Card Cradle below the plaque
-  if ((b.accessory === "stand" || b.accessory === "card_cradle") && b.builder === "plaque") {
-    ctx.save();
-    const isStand = b.accessory === "stand";
-    const aw = (isStand ? Math.min(b.w * 0.78, 86) : Math.max(b.w, 96)) * s;
-    const ah = (isStand ? 22 : 24) * s;
-    const ay = bhPx * 0.5 + 10 * s;
-    ctx.fillStyle = b.color;
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(-aw * 0.5, ay, aw, ah, 4 * s); else ctx.rect(-aw * 0.5, ay, aw, ah);
-    ctx.fill(); ctx.stroke();
-    // Draw slot or front notch
-    ctx.fillStyle = "#0b1120";
-    if (isStand) {
-      ctx.fillRect(-aw * 0.46, ay + ah * 0.42, aw * 0.92, Math.max(3, (b.t || 3.2) * s));
-    } else {
-      ctx.fillRect(-aw * 0.42, ay + 4 * s, aw * 0.84, ah - 8 * s);
-      ctx.fillRect(-aw * 0.32, ay + ah - 5 * s, aw * 0.64, 6 * s);
-    }
-    ctx.fillStyle = "#38bdf8";
-    ctx.font = "bold 9px system-ui,sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    ctx.fillText(isStand ? "+ ANGLED DISPLAY STAND FOOT" : "+ BUSINESS CARD CRADLE", 0, ay + ah + 4);
-    ctx.restore();
-  }
-  if (b.border_rim && !backView && b.print_mode !== "face_down") {
-    traceShapePath(ctx, b.shape, Math.max(8, bwPx - 5.2 * s), Math.max(8, bhPx - 5.2 * s), Math.max(1, (b.corner_r || 6) * s - 2));
-    ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 2.2; ctx.stroke();
-  }
-  ctx.restore();
-
-  // Draw Keychain Loop holes & outline on top of base edge so loops never vanish behind the base
-  scene.layers.filter(l => !l.hidden && l.type === "loop").forEach(l => {
-    const p = mmToPx(l.x, l.y);
-    const or = (l.od || 10.4) * 0.5 * s, ir = (l.id_mm || 4.8) * 0.5 * s;
-    ctx.save();
-    ctx.beginPath(); ctx.arc(p.x, p.y, ir, 0, Math.PI * 2);
-    ctx.fillStyle = "#0b1120"; ctx.fill();
-    ctx.strokeStyle = l.id === selId ? "#38bdf8" : "rgba(148,163,184,0.75)"; ctx.lineWidth = 1.4; ctx.stroke();
-    ctx.beginPath(); ctx.arc(p.x, p.y, or, 0, Math.PI * 2);
-    ctx.strokeStyle = l.id === selId ? "#38bdf8" : "rgba(148,163,184,0.45)"; ctx.lineWidth = 1.2; ctx.stroke();
-    ctx.restore();
-  });
-
-  // Draw Layers
-  scene.layers.forEach(l => {
-    if (l.hidden || l.type === "loop") return;
-    if (b.builder === "paracord_beads" && l.type === "text") return;
-    const p = mmToPx(l.x, l.y);
-    const lwPx = l.w * s, lhPx = l.h * s;
-    const isHole = l.type === "hole";
-    if (isHole) {
-      const diamPx = (l.diam || 5.0) * s;
-      const rimPx = (l.rim_od || 0) * s;
-      const rMm = Math.max(l.diam || 5.0, l.rim_od || 0) * 0.5;
-      const edgeWarn = (Math.abs(l.x) + rMm > b.w * 0.5 - 1.8) || (Math.abs(l.y) + rMm > b.h * 0.5 - 1.8);
-      ctx.save();
-      if (rimPx > diamPx + 1.2 * s) {
-        ctx.beginPath(); ctx.arc(p.x, p.y, rimPx * 0.5, 0, Math.PI * 2);
-        ctx.fillStyle = b.color; ctx.fill();
-        ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.4; ctx.stroke();
-      }
-      ctx.beginPath(); ctx.arc(p.x, p.y, diamPx * 0.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#090f1d"; ctx.fill();
-      ctx.strokeStyle = edgeWarn ? "#f59e0b" : (l.id === selId ? "#38bdf8" : "#ef4444");
-      ctx.lineWidth = edgeWarn ? 2.4 : 1.8;
-      if (l.through === false) ctx.setLineDash([4, 3]);
-      ctx.stroke(); ctx.setLineDash([]);
-      ctx.restore();
-      return;
-    }
-    const isNfc = l.type === "nfc";
-    if (!backView && isNfc) {
-      ctx.save();
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath(); ctx.arc(p.x, p.y, lwPx * 0.5, 0, Math.PI * 2);
-      ctx.strokeStyle = l.id === selId ? "#fbbf24" : "rgba(245,158,11,0.65)"; ctx.lineWidth = 1.8; ctx.stroke();
-      ctx.fillStyle = "rgba(245,158,11,0.12)"; ctx.fill();
-      ctx.fillStyle = "#fbbf24"; ctx.font = "bold 9px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("NFC/MAG", p.x, p.y);
-      ctx.restore();
-      return;
-    }
-    if (backView && !isNfc && !(l.type === "shape" && l.mode === "cut" && l.through)) return;
-
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(-(backView ? -(l.rot || 0) : (l.rot || 0)) * Math.PI / 180);
-
-    if (isNfc) {
-      ctx.beginPath(); ctx.arc(0, 0, lwPx * 0.5, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(245,158,11,0.28)"; ctx.fill();
-      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.stroke();
-      ctx.fillStyle = "#fde68a"; ctx.font = "bold 10px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText((l.preset || "NFC").toUpperCase(), 0, 0);
-    } else if (l.type === "shape") {
-      traceShapePath(ctx, l.shape || "rounded_rect", lwPx, lhPx, Math.min(lwPx, lhPx) * 0.15);
-      if (l.mode === "cut") {
-        ctx.fillStyle = "#090f1d"; ctx.fill();
-        ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 1.6; ctx.setLineDash([3,2]); ctx.stroke(); ctx.setLineDash([]);
-      } else if (l.shape === "frame") {
-        ctx.strokeStyle = l.color; ctx.lineWidth = Math.max(2, 2.2 * s); ctx.stroke();
-      } else {
-        ctx.fillStyle = l.color; ctx.fill();
-      }
-    } else if (l.type === "text") {
-      const fFam = (l.font_id && customFonts[l.font_id]) ? `"${customFonts[l.font_id].cssFamily}",sans-serif` : (FONT_MAP[l.font || "sans"] || FONT_MAP.sans);
-      const lines = String(l.text || "TEXT").split("\n");
-      const lineH = lhPx / Math.max(1, lines.length);
-      let fsz = Math.max(8, lineH * 0.86);
-      const wt = l.bold === false ? "normal" : "bold";
-      const st = l.italic ? "italic " : "";
-      ctx.font = st + wt + " " + fsz + "px " + fFam;
-      const maxTw = Math.max(...lines.map(ln => ctx.measureText(ln).width), 1);
-      if (maxTw > lwPx) { fsz = Math.max(7, fsz * (lwPx / maxTw)); ctx.font = st + wt + " " + fsz + "px " + fFam; }
-      ctx.fillStyle = l.mode === "cut" ? "#090f1d" : l.color;
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      lines.forEach((ln, idx) => {
-        const yy = (idx - (lines.length - 1) * 0.5) * (fsz * 1.12);
-        ctx.fillText(ln, 0, yy);
-        if (l.mode === "cut") { ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 0.8; ctx.strokeText(ln, 0, yy); }
-      });
-    } else if (l.type === "icon") {
-      if (l.icon === "custom" && customIconPrev[l.id]) {
-        ctx.drawImage(customIconPrev[l.id], -lwPx * 0.5, -lhPx * 0.5, lwPx, lhPx);
-      } else {
-        const g = ICON_GLYPHS[l.icon || "star"] || "★";
-        ctx.save();
-        if (mono) ctx.filter = "grayscale(1) brightness(1.45)";
-        ctx.fillStyle = mono ? "#e2e8f0" : (l.mode === "cut" ? "#090f1d" : l.color);
-        ctx.font = "bold " + Math.round(Math.min(lwPx, lhPx) * 0.88) + "px system-ui,sans-serif";
-        ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(g, 0, 1);
-        ctx.restore();
-      }
-    } else if (l.type === "qr") {
-      const qr = qrCache[l.id];
-      ctx.fillStyle = "rgba(255,255,255,0.06)"; ctx.fillRect(-lwPx*0.5, -lhPx*0.5, lwPx, lhPx);
-      if (qr && qr.rows) {
-        const n = qr.size, cell = Math.min(lwPx, lhPx) / n;
-        const ox = -n * cell * 0.5, oy = -n * cell * 0.5;
-        ctx.fillStyle = l.color;
-        for (let r = 0; r < n; r++) {
-          const row = qr.rows[r];
-          for (let c = 0; c < n; c++) if (row[c] === "1") ctx.fillRect(ox + c * cell, oy + r * cell, cell + 0.3, cell + 0.3);
-        }
-      } else {
-        ctx.strokeStyle = l.color; ctx.strokeRect(-lwPx*0.45, -lhPx*0.45, lwPx*0.9, lhPx*0.9);
-        ctx.fillStyle = l.color; ctx.font = "bold 10px monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText("QR", 0, 0);
-      }
-    } else if (l.type === "image") {
-      const im = imgPrevCache[l.img_id];
-      if (im) {
-        const drawIm = mono ? makeMonoReliefCanvas(im, "#e2e8f0", l.relief_mode || "dark") : im;
-        ctx.drawImage(drawIm, -lwPx * 0.5, -lhPx * 0.5, lwPx, lhPx);
-      } else {
-        ctx.strokeStyle = "#38bdf8"; ctx.setLineDash([4,3]); ctx.strokeRect(-lwPx*0.5, -lhPx*0.5, lwPx, lhPx); ctx.setLineDash([]);
-        ctx.fillStyle = "#94a3b8"; ctx.font = "10px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText("Upload Image", 0, 0);
-      }
-    }
-    ctx.restore();
-  });
-
-  // Draw Canva-style Selection Box + Resize Corner + Rotate Handle
-  const sel = getSel();
-  if (sel && !sel.hidden) {
-    const p = mmToPx(sel.x, sel.y);
-    const sw = (sel.type === "loop" ? (sel.od || 10.4) : sel.w) * s;
-    const sh = (sel.type === "loop" ? (sel.od || 10.4) : sel.h) * s;
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(-(backView ? -(sel.rot || 0) : (sel.rot || 0)) * Math.PI / 180);
-    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]);
-    ctx.strokeRect(-sw*0.5 - 3, -sh*0.5 - 3, sw + 6, sh + 6);
-    ctx.setLineDash([]);
-    if (sel.type !== "loop" && sel.type !== "nfc") {
-      // Bottom-right Resize Handle
-      ctx.fillStyle = "#38bdf8"; ctx.fillRect(sw*0.5 - 1, sh*0.5 - 1, 9, 9);
-      ctx.strokeStyle = "#0b1120"; ctx.lineWidth = 1.2; ctx.strokeRect(sw*0.5 - 1, sh*0.5 - 1, 9, 9);
-      // Top Rotate Handle
-      ctx.beginPath(); ctx.moveTo(0, -sh*0.5 - 3); ctx.lineTo(0, -sh*0.5 - 16); ctx.strokeStyle = "#38bdf8"; ctx.stroke();
-      ctx.beginPath(); ctx.arc(0, -sh*0.5 - 18, 5, 0, Math.PI * 2); ctx.fillStyle = "#f59e0b"; ctx.fill(); ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  if (drawFreeMode && freeStroke.length > 1) {
-    ctx.save();
-    ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2.5; ctx.setLineDash([5, 3]);
-    ctx.beginPath();
-    freeStroke.forEach((pt, idx) => { const p = mmToPx(pt[0], pt[1]); if (idx === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
-    ctx.stroke(); ctx.setLineDash([]);
-    ctx.restore();
-  }
-  // Side-by-Side Monochrome Companion Preview (Paper Embosser Female Die / Fondant Stamp / Mirrored TPU Stamp)
-  if (mono) {
-    const cxR = W * 0.73;
-    const bld = b.builder;
-    // Center divider
-    ctx.save();
-    ctx.strokeStyle = "#1e293b"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(W * 0.5, 24); ctx.lineTo(W * 0.5, H - 18); ctx.stroke();
-    ctx.setLineDash([]);
-    // Labels under left and right parts
-    ctx.font = "700 10.5px system-ui,sans-serif"; ctx.textAlign = "center";
-    const lblL = bld === "paper_embosser" ? "MALE DIE (Raised +1.1 mm · Edit Here)" : (bld === "cookie_cutter" ? "CUTTER BLADE (14 mm + Flange · Edit Here)" : "DESIGN (Readable · Edit Here)");
-    const lblR = bld === "paper_embosser" ? "FEMALE DIE (Recessed · Mirrored · +0.35 mm)" : (bld === "cookie_cutter" ? "FONDANT STAMP (Mirrored Emboss)" : "PRINT FACE (Auto-Mirrored +2.2 mm)");
-    ctx.fillStyle = "#38bdf8"; ctx.fillText(lblL, cxStage, H - 10);
-    ctx.fillStyle = "#cbd5e1"; ctx.fillText(lblR, cxR, H - 10);
-
-    // Draw Right-Side Companion Base
-    ctx.translate(cxR, H * 0.5);
-    const rw = bld === "cookie_cutter" ? Math.max(12, bwPx - 4 * s) : bwPx;
-    const rh = bld === "cookie_cutter" ? Math.max(12, bhPx - 4 * s) : bhPx;
-    traceShapePath(ctx, b.shape, rw, rh, (b.corner_r || 6) * s);
-    ctx.fillStyle = bld === "paper_embosser" ? "#334155" : "#1e293b";
-    ctx.fill();
-    ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.8; ctx.stroke();
-
-    // Draw Mirrored Monochrome Relief/Recess of ALL visible content layers on Right-Side Companion!
-    ctx.scale(-1, 1); // True X-mirror for Female Die / Fondant Stamp / Rubber Stamp!
-    scene.layers.forEach(l => {
-      if (l.hidden || l.type === "loop" || l.type === "nfc") return;
-      ctx.save();
-      ctx.translate(l.x * s, -l.y * s);
-      ctx.rotate(-(l.rot || 0) * Math.PI / 180);
-      const lw = l.w * s, lh = l.h * s;
-      const monoFill = bld === "paper_embosser" ? "#090f1d" : "#e2e8f0";
-      const monoStroke = bld === "paper_embosser" ? "rgba(148,163,184,0.65)" : "rgba(15,23,42,0.5)";
-      if (l.type === "text") {
-        const fMap = {sans:"Arial,sans-serif",impact:"Impact,Arial Black,sans-serif",serif:"Georgia,serif",script:"Brush Script MT,Segoe Script,cursive",mono:"Consolas,monospace"};
-        const fam = fMap[l.font] || fMap.sans;
-        ctx.font = `${l.italic?"italic ":""}${l.bold?"900 ":"600 "}${Math.max(8, lh * 0.82)}px ${fam}`;
-        ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillStyle = monoFill;
-        ctx.fillText(l.text || "", 0, 0, lw);
-        ctx.strokeStyle = monoStroke; ctx.lineWidth = 0.8; ctx.strokeText(l.text || "", 0, 0, lw);
-      } else if (l.type === "icon") {
-        if (l.icon === "custom" && customIconPrev[l.id]) {
-          const srcC = customIconPrev[l.id];
-          const tmp = document.createElement("canvas"); tmp.width = srcC.width; tmp.height = srcC.height;
-          const tctx = tmp.getContext("2d");
-          tctx.drawImage(srcC, 0, 0);
-          tctx.globalCompositeOperation = "source-in";
-          tctx.fillStyle = monoFill;
-          tctx.fillRect(0, 0, tmp.width, tmp.height);
-          ctx.drawImage(tmp, -lw * 0.5, -lh * 0.5, lw, lh);
-        } else {
-          const g = ICON_GLYPHS[l.icon || "star"] || "★";
-          ctx.save();
-          ctx.filter = bld === "paper_embosser" ? "grayscale(1) brightness(0.22)" : "grayscale(1) brightness(1.45)";
-          ctx.fillStyle = monoFill;
-          ctx.font = "bold " + Math.round(Math.min(lw, lh) * 0.88) + "px system-ui,sans-serif";
-          ctx.textAlign = "center"; ctx.textBaseline = "middle";
-          ctx.fillText(g, 0, 1);
-          ctx.restore();
-        }
-      } else if (l.type === "image" && l.img_id && imgPrevCache[l.img_id]) {
-        const tmp = makeMonoReliefCanvas(imgPrevCache[l.img_id], monoFill, l.relief_mode || "dark");
-        ctx.drawImage(tmp, -lw * 0.5, -lh * 0.5, lw, lh);
-      } else if (l.type === "shape") {
-        traceShapePath(ctx, l.shape || "circle", lw, lh, 4);
-        ctx.fillStyle = monoFill; ctx.fill();
-      }
-      ctx.restore();
-    });
-    ctx.restore();
-  } else if (isSideBySide()) {
-    const cxR = W * 0.73;
-    const bld = b.builder || "plaque";
-    ctx.save();
-    ctx.strokeStyle = "rgba(148,163,184,0.22)"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(W * 0.5, 16); ctx.lineTo(W * 0.5, H - 16); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.font = "700 10.5px system-ui,sans-serif"; ctx.textAlign = "center";
-    const lblL = bld === "lightbox" ? "DIFFUSER FRONT (Edit Artwork Here)" : (bld === "box_case" ? "SNAP-FIT CUSTOM LID (Edit Here)" : "DRINK COASTER (Edit Here)");
-    const lblR = bld === "lightbox" ? ("LED HOUSING (" + (b.box_depth || 28) + " mm Deep + USB Notch)") : (bld === "box_case" ? ("HOLLOW BOX BODY (" + (b.box_depth || 30) + " mm Deep)") : "4-COASTER STACKER HOLDER (+26 mm)");
-    ctx.fillStyle = "#38bdf8"; ctx.fillText(lblL, cxStage, H - 10);
-    ctx.fillStyle = "#cbd5e1"; ctx.fillText(lblR, cxR, H - 10);
-
-    ctx.translate(cxR, H * 0.5);
-    const rw = b.accessory === "coaster_stacker" ? (bwPx + 7 * s) : bwPx;
-    const rh = b.accessory === "coaster_stacker" ? (bhPx + 7 * s) : bhPx;
-    traceShapePath(ctx, b.shape === "auto_contour" ? "rounded_rect" : b.shape, rw, rh, (b.corner_r || 6) * s);
-    ctx.fillStyle = b.color; ctx.fill();
-    ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 2; ctx.stroke();
-    const wallPx = Math.max(4, (b.wall_t || 2.4) * s * 1.4);
-    traceShapePath(ctx, b.shape === "auto_contour" ? "rounded_rect" : b.shape, Math.max(10, rw - wallPx * 2), Math.max(10, rh - wallPx * 2), Math.max(1, (b.corner_r || 6) * s - 2));
-    ctx.fillStyle = "#0b1120"; ctx.fill();
-    ctx.strokeStyle = bld === "lightbox" ? "rgba(250,204,21,0.55)" : "rgba(56,189,248,0.45)"; ctx.lineWidth = 1.4; ctx.stroke();
-    if (bld === "lightbox") {
-      ctx.fillStyle = "#facc15"; ctx.fillRect(-6 * s, rh * 0.5 - wallPx, 12 * s, wallPx + 2);
-      ctx.fillStyle = "#facc15"; ctx.font = "bold 9px system-ui,sans-serif"; ctx.fillText("USB", 0, rh * 0.5 - wallPx - 6);
-    }
-    if (b.accessory === "coaster_stacker") {
-      ctx.fillStyle = "#0b1120"; ctx.fillRect(-rw * 0.16, rh * 0.5 - wallPx - 4, rw * 0.32, wallPx + 8);
-    }
-    ctx.restore();
-  }
-
-    const accTag = b.accessory !== "none" ? " · +" + b.accessory.replace("_", " ") : "";
-  document.getElementById("hudDim").textContent = b.w + " × " + b.h + " × " + b.t + " mm" + (b.print_mode === "face_down" ? " · Face-Down AMS" : " · Raised") + accTag;
-}
-
+function drawStage(){ if (typeof draw3DOverlay === "function") draw3DOverlay(); }
 function renderLayersList(){
   const box = document.getElementById("layerList");
   document.getElementById("layerCnt").textContent = String(scene.layers.length);
@@ -4069,7 +4893,12 @@ function renderInspector(){
       plaque: plaqueBadge,
       bubble_puffy: "🎈 Bubble / Puffy 3D Name Keychain",
       standup_3d: "🏛️ Stand-Up 3D Initial / Name (Self-Standing)",
-      paracord_beads: "📿 Paracord Letter Beads (Ø4.5mm Through-Hole)",
+            paracord_beads: "📿 Paracord Letter Beads (Ø4.5mm Through-Hole)",
+      spinning_gear: "⚙️ Spinning Gear Keychain (V-Groove 45° PIP)",
+      flexi_name: "🔗 Flexi Articulated Name Keychain (PIP)",
+      dual_illusion: "🔀 Dual Name Illusion (Flip Ambigram ±45°)",
+      layered_shape: "🌸 Layered Boutique Shape Keychain (3-Color)",
+      music_plaque: "🎵 Music / Wi-Fi QR Player Plaque",
       lightbox: "💡 LED Lightbox (Hollow Shell + Diffuser + USB)",
       box_case: "📦 Parametric Box + Snap-Fit Custom Lid",
       cafe_caddy: "🍽️ Café Napkin & Sugar Caddy + Front Sign",
@@ -4197,6 +5026,74 @@ function renderInspector(){
       <div class="sec-h"><span>⚙️ 3D Base Settings</span></div>
       <div style="font-size:10.5px;font-weight:700;color:#38bdf8;background:#0ea5e918;border:1px solid #0ea5e944;border-radius:6px;padding:5px 8px;">${modeBadges[bld] || "🎨 Custom 3D"}</div>
       ${kcStyleHtml}
+      ${(bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion" || bld === "layered_shape" || bld === "music_plaque") ? (() => {
+        const tl = (scene.layers || []).find(x => !x.hidden && x.type === "text") || null;
+        const ql = (scene.layers || []).find(x => !x.hidden && x.type === "qr") || null;
+        const tl2 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1] || null;
+        return `
+        ${tl ? `<div class="fld"><label>${bld === "dual_illusion" ? "First Name (Angle +45°)" : (bld === "music_plaque" ? "Song / Title" : "Custom Name / Text")}</label><input type="text" id="v4MainName" value="${(tl.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
+        ${bld === "music_plaque" && tl2 ? `<div class="fld"><label>Artist / Subtitle</label><input type="text" id="v4SubName" value="${(tl2.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
+        ${bld === "music_plaque" ? `<div class="fld"><label>Plaque Mode</label><select id="bPlaqueMode"><option value="music" ${(b.plaque_mode||"music")==="music"?"selected":""}>Music Player Plaque</option><option value="wifi" ${b.plaque_mode==="wifi"?"selected":""}>Wi-Fi Network Sign (No Player)</option></select></div>` : ""}
+        ${bld === "music_plaque" && (b.plaque_mode || "music") === "wifi" ? `
+          <div class="g2">
+            <div class="fld"><label>Wi-Fi Network (SSID)</label><input type="text" id="bWifiSsid" value="${(b.wifi_ssid||"MyGuestWiFi").replace(/"/g,"&quot;")}"></div>
+            <div class="fld"><label>Wi-Fi Password</label><input type="text" id="bWifiPass" value="${(b.wifi_pass||"Welcome2026").replace(/"/g,"&quot;")}"></div>
+          </div>
+          <div class="fld"><label>Wi-Fi Security</label><select id="bWifiSec"><option value="WPA" ${(b.wifi_sec||"WPA")==="WPA"?"selected":""}>WPA / WPA2 / WPA3</option><option value="WEP" ${b.wifi_sec==="WEP"?"selected":""}>WEP</option><option value="nopass" ${b.wifi_sec==="nopass"?"selected":""}>Open (No Password)</option></select></div>
+        ` : (bld === "music_plaque" && ql ? `<div class="fld"><label>QR Code URL / Song Link</label><input type="text" id="v4QrTxt" value="${(ql.qr_text||'').replace(/"/g,'&quot;')}"></div>` : "")}
+        ${tl ? `<div class="g2">
+          <div class="fld"><label>Font Style</label><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
+          <div class="fld"><label>Letter Color</label><input type="color" id="v4LetCol" value="${tl.color||'#FFFFFF'}"></div>
+        </div>
+        <div class="g2" style="align-items:center;">
+          <button type="button" class="tbtn" id="btnV4UpFont" style="justify-content:center;">+ Install .TTF / .OTF</button>
+          ${tl.font_id && customFonts[tl.font_id] ? `<button type="button" class="tbtn danger" id="btnV4DelFont" style="justify-content:center;">Remove Font</button>` : `<span style="font-size:10px;color:#64748b;">${Object.keys(customFonts).length ? Object.keys(customFonts).length + " custom font(s) saved" : "Saved permanently"}</span>`}
+        </div>` : ""}`;
+      })() : ""}
+      ${bld === "spinning_gear" ? `
+        <div class="g2">
+          <div class="fld"><label>Teeth / Gear</label><input type="number" id="bGearTeeth" min="10" max="16" step="1" value="${b.gear_teeth||12}"></div>
+          <div class="fld"><label>Module (mm)</label><input type="number" id="bGearMod" min="1.3" max="2.3" step="0.05" value="${b.gear_mod||1.65}"></div>
+        </div>
+        <div class="g2">
+          <div class="fld"><label>Hub Clearance (mm)</label><input type="number" id="bHubClr" min="0.20" max="0.45" step="0.02" value="${b.hub_clearance||0.30}"></div>
+          <div class="fld"><label>Gear Color</label><input type="color" id="bGearCol" value="${b.gear_color||'#F59E0B'}"></div>
+        </div>
+      ` : ""}
+      ${bld === "flexi_name" ? `
+        <div class="g3">
+          <div class="fld"><label>Tile W</label><input type="number" id="bTileW" min="13" max="24" step="1" value="${b.tile_w||16}"></div>
+          <div class="fld"><label>Tile H</label><input type="number" id="bTileH" min="14" max="26" step="1" value="${b.tile_h||18}"></div>
+          <div class="fld"><label>Clearance</label><input type="number" id="bHubClr" min="0.25" max="0.50" step="0.02" value="${b.hub_clearance||0.35}"></div>
+        </div>
+      ` : ""}
+      ${bld === "dual_illusion" ? `
+        <div class="fld"><label>Second Name (Angle -45°)</label><input type="text" id="bTextB" value="${(b.text_b||'LIFE').replace(/"/g,'&quot;')}"></div>
+        <div class="g2">
+          <div class="fld"><label>Cell Size (mm)</label><input type="number" id="bCellMm" min="14" max="28" step="1" value="${b.cell_mm||18}"></div>
+          <div class="fld"><label>Letter Height</label><input type="number" id="bLetH3d" min="14" max="36" step="1" value="${b.letter_h_3d||22}"></div>
+        </div>
+      ` : ""}
+      ${bld === "layered_shape" ? `
+        <div class="g2">
+          <div class="fld"><label>Shape</label><select id="bLayShape"><option value="flower" ${b.shape==="flower"?"selected":""}>Flower</option><option value="heart" ${b.shape==="heart"?"selected":""}>Heart</option><option value="cloud" ${b.shape==="cloud"?"selected":""}>Cloud</option><option value="paw" ${b.shape==="paw"?"selected":""}>Paw Print</option><option value="jersey" ${b.shape==="jersey"?"selected":""}>Sports Jersey</option><option value="star" ${b.shape==="star"?"selected":""}>Star</option></select></div>
+          <div class="fld"><label>Inner Cushion Color</label><input type="color" id="bMidCol" value="${b.mid_color||'#FDF2F8'}"></div>
+        </div>
+      ` : ""}
+      ${bld === "music_plaque" ? `
+        ${(b.plaque_mode || "music") !== "wifi" ? `
+          <div class="fld"><label>Timeline Position: <span id="lblProgVal">${Math.round(b.player_progress != null ? b.player_progress : 38)}%</span></label><input type="range" id="bPlayerProg" min="0" max="100" step="1" value="${Math.round(b.player_progress != null ? b.player_progress : 38)}"></div>
+          <div class="g2">
+            <div class="fld"><label>Center Button</label><select id="bPlayerBtn"><option value="play" ${(b.player_btn||"play")==="play"?"selected":""}>Play</option><option value="pause" ${b.player_btn==="pause"?"selected":""}>Pause</option><option value="none" ${b.player_btn==="none"?"selected":""}>None (Bar Only)</option></select></div>
+            <div class="fld" style="justify-content:flex-end;padding-top:14px;"><label class="chk"><input type="checkbox" id="bPlayerSkip" ${b.player_skip !== false ? "checked" : ""}> Prev / Next</label></div>
+          </div>
+        ` : ""}
+        <div class="g2">
+          <div class="fld"><label>QR Pad Color</label><input type="color" id="bPadCol" value="${b.pad_color||'#FFFFFF'}"></div>
+          ${(b.plaque_mode || "music") !== "wifi" ? `<div class="fld"><label>Player Accent</label><input type="color" id="bAccCol" value="${b.accent_color||'#22C55E'}"></div>` : `<div></div>`}
+        </div>
+      ` : ""}
+      <div id="swapGuideBox" class="swap-strip" style="display:none;"></div>
       ${bld !== "paracord_beads" ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>Base Shape</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">Sticker Outline</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
       <div class="g3">
         <div class="fld"><label>Width</label><input type="number" id="b_w" min="20" max="240" value="${b.w}"></div>
@@ -4216,7 +5113,150 @@ function renderInspector(){
         <button type="button" class="tbtn ${drawFreeMode ? "active" : "pri"}" id="btnDrawFree" style="flex:1;justify-content:center;">${drawFreeMode ? "✏️ Drawing... (Drag on Canvas)" : "✏️ Draw Freeform Base"}</button>
       </div>
     `;
-    const bind = (id, fn) => { const el = box.querySelector("#" + id); if (el) { el.oninput = fn; el.onchange = fn; } };
+    const scheduleLive3D = (ms) => { schedule3DRebuild(ms || 160); };
+    const bind = (id, fn) => {
+      const el = box.querySelector("#" + id);
+      if (el) {
+        el.oninput = e => { fn(e); scheduleLive3D(240); };
+        el.onchange = e => { fn(e); scheduleLive3D(60); };
+      }
+    };
+    const _bindN = (id, key, lo, hi) => {
+      const el = box.querySelector("#" + id);
+      if (!el) return;
+      const apply = () => { const v = parseFloat(el.value); if (!isNaN(v)) { b[key] = Math.max(lo, Math.min(hi, v)); drawStage(); updateEstimator(); scheduleLive3D(200); } };
+      el.oninput = apply;
+      el.onchange = () => { pushUndo(); apply(); scheduleLive3D(40); };
+    };
+    const _bindS = (id, key) => {
+      const el = box.querySelector("#" + id);
+      if (!el) return;
+      const apply = () => { b[key] = el.value; drawStage(); updateEstimator(); scheduleLive3D(180); };
+      el.oninput = apply;
+      el.onchange = () => { pushUndo(); apply(); scheduleLive3D(40); };
+    };
+    _bindN("bGearTeeth", "gear_teeth", 10, 16);
+    _bindN("bGearMod", "gear_mod", 1.3, 2.3);
+    _bindN("bHubClr", "hub_clearance", 0.20, 0.50);
+    _bindS("bGearCol", "gear_color");
+    _bindN("bTileW", "tile_w", 13, 24);
+    _bindN("bTileH", "tile_h", 14, 26);
+    _bindS("bTextB", "text_b");
+    _bindN("bCellMm", "cell_mm", 14, 28);
+    _bindN("bLetH3d", "letter_h_3d", 14, 36);
+    _bindS("bLayShape", "shape");
+    _bindS("bMidCol", "mid_color");
+    _bindS("bPadCol", "pad_color");
+    _bindS("bAccCol", "accent_color");
+    const _syncWifiQR = () => {
+      const ql0 = (scene.layers || []).find(x => !x.hidden && x.type === "qr");
+      if (!ql0) return;
+      const escW = s => String(s || "").replace(/([\\;,:"])/g, "\\$1");
+      const sec = b.wifi_sec || "WPA";
+      const ssid = escW(b.wifi_ssid || "MyGuestWiFi");
+      const pass = sec === "nopass" ? "" : escW(b.wifi_pass || "");
+      ql0.qr_text = `WIFI:T:${sec};S:${ssid};P:${pass};;`;
+      requestQR(ql0);
+    };
+    const _elPM = box.querySelector("#bPlaqueMode");
+    if (_elPM) {
+      _elPM.onchange = () => {
+        pushUndo();
+        b.plaque_mode = _elPM.value;
+        const pbl = (scene.layers || []).find(x => x.type === "shape" && x.shape === "player_bar");
+        const tl0 = (scene.layers || []).find(x => !x.hidden && x.type === "text");
+        const tl1 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1];
+        if (b.plaque_mode === "wifi") {
+          if (pbl) pbl.hidden = true;
+          if (!b.wifi_ssid) b.wifi_ssid = "MyGuestWiFi";
+          if (b.wifi_pass == null) b.wifi_pass = "Welcome2026";
+          if (!b.wifi_sec) b.wifi_sec = "WPA";
+          if (tl0 && tl0.text === "OUR SONG") tl0.text = "FREE WI-FI";
+          if (tl1 && tl1.text === "SEVENLABS 3D") tl1.text = b.wifi_ssid;
+          _syncWifiQR();
+        } else {
+          if (pbl) pbl.hidden = false;
+          if (tl0 && tl0.text === "FREE WI-FI") tl0.text = "OUR SONG";
+        }
+        refreshAll();
+      };
+    }
+    ["bWifiSsid", "bWifiPass", "bWifiSec"].forEach((wid, wi) => {
+      const wel = box.querySelector("#" + wid);
+      if (!wel) return;
+      const keys = ["wifi_ssid", "wifi_pass", "wifi_sec"];
+      const applyW = () => {
+        b[keys[wi]] = wel.value;
+        if (wi === 0) {
+          const tl1 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1];
+          if (tl1) tl1.text = b.wifi_ssid || "Wi-Fi";
+        }
+        _syncWifiQR();
+        renderLayersList(); drawStage(); scheduleLive3D(200);
+      };
+      wel.oninput = applyW;
+      wel.onchange = () => { pushUndo(); applyW(); scheduleLive3D(40); };
+    });
+    const _elPP = box.querySelector("#bPlayerProg");
+    if (_elPP) {
+      _elPP.oninput = () => {
+        b.player_progress = parseFloat(_elPP.value) || 0;
+        const lv = box.querySelector("#lblProgVal"); if (lv) lv.textContent = Math.round(b.player_progress) + "%";
+        scheduleLive3D(140);
+      };
+      _elPP.onchange = () => { pushUndo(); b.player_progress = parseFloat(_elPP.value) || 0; scheduleLive3D(30); };
+    }
+    _bindS("bPlayerBtn", "player_btn");
+    const _elPS = box.querySelector("#bPlayerSkip");
+    if (_elPS) {
+      _elPS.onchange = () => { pushUndo(); b.player_skip = _elPS.checked; scheduleLive3D(40); };
+    }
+    const _tl = (scene.layers || []).find(x => !x.hidden && x.type === "text");
+    const _tl2 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1];
+    const _ql = (scene.layers || []).find(x => !x.hidden && x.type === "qr");
+    const _elMN = box.querySelector("#v4MainName");
+    if (_elMN && _tl) {
+      const applyMN = () => { _tl.text = _elMN.value || "ORCA"; renderLayersList(); drawStage(); updateEstimator(); scheduleLive3D(220); };
+      _elMN.oninput = applyMN;
+      _elMN.onchange = () => { pushUndo(); applyMN(); scheduleLive3D(40); };
+    }
+    const _elSN = box.querySelector("#v4SubName");
+    if (_elSN && _tl2) {
+      const applySN = () => { _tl2.text = _elSN.value || ""; renderLayersList(); drawStage(); scheduleLive3D(220); };
+      _elSN.oninput = applySN;
+      _elSN.onchange = () => { pushUndo(); applySN(); scheduleLive3D(40); };
+    }
+    const _elQR = box.querySelector("#v4QrTxt");
+    if (_elQR && _ql) {
+      const applyQR = () => { _ql.qr_text = _elQR.value || "https://orcaslicer.com"; requestQR(_ql); drawStage(); scheduleLive3D(280); };
+      _elQR.oninput = applyQR;
+      _elQR.onchange = () => { pushUndo(); applyQR(); scheduleLive3D(60); };
+    }
+    const _elFS = box.querySelector("#v4FontSel");
+    if (_elFS && _tl) {
+      _elFS.onchange = () => {
+        pushUndo();
+        const v = _elFS.value;
+        if (v.startsWith("custom:")) {
+          const fid = v.slice(7);
+          _tl.font_id = fid; if (_tl2) _tl2.font_id = fid;
+        } else {
+          delete _tl.font_id; _tl.font = v;
+          if (_tl2) { delete _tl2.font_id; _tl2.font = v; }
+        }
+        refreshAll();
+      };
+    }
+    const _btnV4UF = box.querySelector("#btnV4UpFont");
+    if (_btnV4UF && _tl) _btnV4UF.onclick = () => { pendingFontTargetId = _tl.id; document.getElementById("fontUpload").click(); };
+    const _btnV4DF = box.querySelector("#btnV4DelFont");
+    if (_btnV4DF && _tl && _tl.font_id) _btnV4DF.onclick = () => { uninstallCustomFont(_tl.font_id); };
+    const _elLC = box.querySelector("#v4LetCol");
+    if (_elLC && _tl) {
+      const applyLC = () => { _tl.color = _elLC.value; renderLayersList(); drawStage(); scheduleLive3D(140); };
+      _elLC.oninput = applyLC;
+      _elLC.onchange = () => { pushUndo(); applyLC(); scheduleLive3D(40); };
+    }
     if (box.querySelector("#b_kcstyle")) {
       box.querySelector("#b_kcstyle").value = bld;
       box.querySelector("#b_kcstyle").onchange = e => {
@@ -4271,7 +5311,7 @@ function renderInspector(){
       <div class="fld"><label>Text (multi-line supported)</label><textarea id="e_txt" rows="2"></textarea></div>
       <div class="g2">
         <div class="fld"><label>Font</label>
-          <select id="e_font"><option value="sans">Bold Sans</option><option value="impact">Impact Display</option><option value="serif">Classic Serif</option><option value="mono">Tech Mono</option><option value="script">Brush Script</option></select>
+          <select id="e_font"><option value="sans">Bold Sans</option><option value="impact">Impact Display</option><option value="serif">Classic Serif</option><option value="mono">Tech Mono</option><option value="script">Brush Script</option>${_customFontOptgroup(l.font_id)}</select>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px;justify-content:center;padding-top:10px;">
           <label class="chk"><input type="checkbox" id="e_bold" ${l.bold !== false ? "checked" : ""}> Bold</label>
@@ -4298,7 +5338,7 @@ function renderInspector(){
   } else if (l.type === "shape") {
     extra = `
       <div class="fld"><label>Shape</label>
-        <select id="e_sh"><option value="rounded_rect">Rounded Rect</option><option value="circle">Circle / Hole</option><option value="star">Star</option><option value="heart">Heart</option><option value="hexagon">Hexagon</option><option value="frame">Border Frame</option></select>
+        <select id="e_sh"><option value="rounded_rect">Rounded Rect</option><option value="circle">Circle / Hole</option><option value="star">Star</option><option value="heart">Heart</option><option value="hexagon">Hexagon</option><option value="frame">Border Frame</option><option value="player_bar">Music Player Bar</option></select>
       </div>
       <label class="chk"><input type="checkbox" id="e_thru" ${l.through !== false ? "checked" : ""}> Through-Hole (when Cut)</label>`;
   } else if (l.type === "image") {
@@ -4398,7 +5438,7 @@ function renderInspector(){
     selId = null; refreshAll();
   };
 
-  const bnd = (id, fn) => { const el = box.querySelector("#" + id); if (el) { el.oninput = fn; el.onchange = fn; } };
+  const bnd = (id, fn) => { const el = box.querySelector("#" + id); if (el) { el.oninput = e => { fn(e); schedule3DRebuild(160); }; el.onchange = e => { fn(e); schedule3DRebuild(40); }; } };
   bnd("e_x", e => { l.x = parseFloat(e.target.value) || 0; drawStage(); });
   bnd("e_y", e => { l.y = parseFloat(e.target.value) || 0; drawStage(); });
   bnd("e_rot", e => { l.rot = parseFloat(e.target.value) || 0; drawStage(); });
@@ -4412,15 +5452,20 @@ function renderInspector(){
   }
   if (l.type === "text") {
     box.querySelector("#e_txt").value = l.text || "";
-    box.querySelector("#e_font").value = l.font || "sans";
+    box.querySelector("#e_font").value = (l.font_id && customFonts[l.font_id]) ? ("custom:" + l.font_id) : (l.font || "sans");
     bnd("e_txt", e => { l.text = e.target.value; drawStage(); renderLayersList(); });
-    bnd("e_font", e => { l.font = e.target.value; drawStage(); });
+    bnd("e_font", e => {
+      const v = e.target.value;
+      if (v.startsWith("custom:")) { l.font_id = v.slice(7); }
+      else { delete l.font_id; l.font = v; }
+      drawStage(); renderInspector();
+    });
     bnd("e_bold", e => { l.bold = e.target.checked; drawStage(); });
     bnd("e_ital", e => { l.italic = e.target.checked; drawStage(); });
     const buf = box.querySelector("#btnUpFont");
     if (buf) buf.onclick = () => { pendingFontTargetId = l.id; document.getElementById("fontUpload").click(); };
     const bcf = box.querySelector("#btnClrFont");
-    if (bcf) bcf.onclick = () => { delete l.font_id; refreshAll(); };
+    if (bcf) bcf.onclick = () => { if (l.font_id) uninstallCustomFont(l.font_id); else refreshAll(); };
   } else if (l.type === "qr") {
     box.querySelector("#e_qr").value = l.qr_text || "";
     let qrT = null;
@@ -4482,7 +5527,60 @@ function updateEstimator(){
   (scene.layers || []).forEach(l => { if (l.mode !== "cut" && l.color) cols.add(String(l.color).toUpperCase()); });
   el.textContent = "~" + grams + "g PLA · " + cols.size + (cols.size === 1 ? " color" : " colors") + " · 0-Error";
 }
-function refreshAll(){ drawStage(); renderInspector(); renderLayersList(); updateEstimator(); }
+const BUILDER_ALLOWED_ADD = {
+  spinning_gear: [],
+  flexi_name: [],
+  dual_illusion: [],
+  paracord_beads: ["text"],
+  layered_shape: ["text", "image", "qr", "icon", "shape", "hole"],
+  music_plaque: ["text", "image", "qr", "icon", "shape", "loop", "hole", "nfc"],
+  cookie_cutter: ["text", "image", "icon", "shape"],
+  paper_embosser: ["text", "image", "icon", "shape"],
+  rubber_stamp: ["text", "image", "icon", "shape"],
+  lightbox: ["text", "image", "qr", "icon", "shape", "hole"],
+  box_case: ["text", "image", "qr", "icon", "shape", "hole"],
+  standup_3d: ["text", "image", "icon", "shape"],
+  bubble_puffy: ["text", "image", "icon", "shape", "loop", "hole"],
+  plaque: ["text", "image", "qr", "icon", "shape", "loop", "hole", "nfc"],
+};
+
+function _allowedAddForScene(sc){
+  const b = (sc && sc.base) || {};
+  const bld = b.builder || "plaque";
+  if (bld !== "plaque") return BUILDER_ALLOWED_ADD[bld] || BUILDER_ALLOWED_ADD.plaque;
+  const ttl = String((sc && sc.title) || "").toLowerCase();
+  const acc = String(b.accessory || "none").toLowerCase();
+  if (acc === "cake_stake" || ttl.includes("cake")) return ["text", "image", "icon", "shape", "hole"];
+  if (acc === "bookmark_clip" || ttl.includes("bookmark")) return ["text", "image", "icon", "shape", "hole"];
+  if (acc === "coaster_stack" || ttl.includes("coaster")) return ["text", "image", "qr", "icon", "shape", "hole"];
+  if (acc === "napkin_caddy" || ttl.includes("caddy")) return ["text", "image", "qr", "icon", "shape", "hole", "nfc"];
+  if (acc === "card_tray" || ttl.includes("card_holder")) return ["text", "image", "qr", "icon", "shape", "hole", "nfc"];
+  if (ttl.includes("wall_art")) return ["text", "image", "qr", "icon", "shape", "hole"];
+  if (ttl.includes("desk_sign") || ttl.includes("sign")) return ["text", "image", "qr", "icon", "shape", "hole", "nfc"];
+  return BUILDER_ALLOWED_ADD.plaque;
+}
+
+function updateSidebarCapabilities(){
+  const bld = (scene && scene.base && scene.base.builder) || "plaque";
+  const allowSet = new Set(_allowedAddForScene(scene));
+  document.querySelectorAll(".addbtn[data-add]").forEach(btn => {
+    const k = btn.getAttribute("data-add");
+    const ok = allowSet.has(k);
+    btn.disabled = !ok;
+    btn.title = ok ? "" : "Not applicable for this 3D template";
+  });
+  const isParamOnly = (bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion");
+  const hi = document.getElementById("hudInfo");
+  if (hi) {
+    hi.textContent = isParamOnly
+      ? "Parametric 3D · Edit text & parameters on the right · Drag to orbit · Scroll to zoom"
+      : (tool3dMode === "move"
+        ? "Click element to move/resize/rotate in 3D · Drag empty space to orbit · Scroll to zoom"
+        : "Orbit mode: Drag anywhere to rotate 3D · Scroll to zoom · Explode Z to inspect layers");
+  }
+}
+
+function refreshAll(){ updateSidebarCapabilities(); if (typeof draw3DOverlay === "function") draw3DOverlay(); renderInspector(); renderLayersList(); updateEstimator(); schedule3DRebuild(120); }
 
 // High-res browser canvas text rasterizer -> crisp SmoothVectorizer + manifold3d typography with FULL accents!
 function rasterizeTextLayer(l){
@@ -4540,7 +5638,7 @@ function doExport(fmt){
     if (l.type === "text" && !l.hidden && !l.font_id) {
       const r = rasterizeTextLayer(l);
       l.mask_b64 = r.mask_b64; l.mask_w = r.mask_w; l.mask_h = r.mask_h;
-      if (payload.base && payload.base.builder === "paracord_beads") l.char_masks = rasterizeCharMasksForText(l.text, l);
+      if (payload.base && (payload.base.builder === "paracord_beads" || payload.base.builder === "spinning_gear" || payload.base.builder === "flexi_name")) l.char_masks = rasterizeCharMasksForText(l.text, l);
     }
   });
   sendMsg({action:"export", format:fmt, scene:payload});
@@ -4549,6 +5647,7 @@ function doExport(fmt){
 // Add Element Buttons
 document.querySelectorAll(".addbtn").forEach(btn => {
   btn.onclick = () => {
+    if (btn.disabled) return;
     pushUndo();
     const t = btn.getAttribute("data-add");
     const defMode = scene.base.print_mode === "face_down" ? "flush" : "raise";
@@ -4778,7 +5877,8 @@ window.addEventListener("keydown", ev => {
 });
 
 // Topbar & Export Bindings
-document.getElementById("tplSel").onchange = e => { pushUndo(); scene = makeTemplate(e.target.value); selId = null; syncAllQRs(); refreshAll(); };
+const _isV4Param3D = (sc) => sc && sc.base && ["spinning_gear","flexi_name","dual_illusion","layered_shape","music_plaque"].includes(sc.base.builder);
+document.getElementById("tplSel").onchange = e => { pushUndo(); scene = makeTemplate(e.target.value); selId = null; syncAllQRs(); refreshAll(); if (_isV4Param3D(scene)) setViewMode("3d"); else if (viewMode === "3d") request3DPreview(); };
 document.getElementById("btnUndo").onclick = doUndo;
 document.getElementById("btnRedo").onclick = doRedo;
 document.getElementById("btnBaseFocus").onclick = () => { selId = null; refreshAll(); };
@@ -4798,14 +5898,68 @@ document.querySelectorAll(".recbtn").forEach(btn => {
     const tpl = document.getElementById("tplSel");
     if (tpl) tpl.value = key;
     selId = null; syncAllQRs(); refreshAll();
+    if (_isV4Param3D(scene)) setViewMode("3d"); else if (viewMode === "3d") request3DPreview();
     showStatus("Recipe loaded: " + btn.textContent, "ok");
   };
 });
 // Custom .TTF / .OTF Font Upload
+const FONT_STORE_KEY = "orca_customizer_fonts_v4";
+
+function _customFontOptgroup(activeFid){
+  const ids = Object.keys(customFonts || {});
+  if (!ids.length) return "";
+  return `<optgroup label="Installed Custom Fonts">` + ids.map(fid => {
+    const nm = String((customFonts[fid] && customFonts[fid].name) || fid).replace(/</g, "&lt;");
+    return `<option value="custom:${fid}" ${activeFid === fid ? "selected" : ""}>${nm}</option>`;
+  }).join("") + `</optgroup>`;
+}
+
+function saveCustomFontsStore(){
+  try {
+    const arr = Object.keys(customFonts).map(fid => ({id: fid, name: customFonts[fid].name, b64: customFonts[fid].b64 || ""})).filter(x => x.b64);
+    localStorage.setItem(FONT_STORE_KEY, JSON.stringify(arr));
+  } catch (e) {}
+}
+
+function uninstallCustomFont(fid){
+  if (!fid || !customFonts[fid]) return;
+  const nm = customFonts[fid].name || fid;
+  delete customFonts[fid];
+  saveCustomFontsStore();
+  if (scene && scene.layers) {
+    scene.layers.forEach(l => { if (l.font_id === fid) delete l.font_id; });
+  }
+  refreshAll();
+  showStatus("Removed custom font: " + nm, "ok");
+}
+
+async function loadSavedFonts(){
+  try {
+    const raw = localStorage.getItem(FONT_STORE_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || !arr.length) return;
+    for (const item of arr) {
+      if (!item || !item.id || !item.b64) continue;
+      const bin = atob(item.b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const fam = "OrcaCust_" + item.id;
+      try {
+        const ff = new FontFace(fam, bytes.buffer);
+        await ff.load();
+        document.fonts.add(ff);
+      } catch (e) {}
+      customFonts[item.id] = {name: item.name || item.id, cssFamily: fam, b64: item.b64};
+      sendMsg({action:"upload_font", font_id:item.id, font_name:item.name || item.id, font_b64:item.b64});
+    }
+    renderInspector();
+  } catch (e) {}
+}
+
 document.getElementById("fontUpload").onchange = ev => {
   const f = ev.target.files && ev.target.files[0]; if (!f) return;
-  const target = scene.layers.find(x => x.id === pendingFontTargetId);
-  if (!target) return;
+  const target = scene.layers.find(x => x.id === pendingFontTargetId) || scene.layers.find(x => !x.hidden && x.type === "text");
   const rd = new FileReader();
   rd.onload = async e => {
     try {
@@ -4815,14 +5969,21 @@ document.getElementById("fontUpload").onchange = ev => {
       const ff = new FontFace(fam, buf);
       await ff.load();
       document.fonts.add(ff);
-      customFonts[fid] = {name: f.name, cssFamily: fam};
-      target.font_id = fid;
       const bytes = new Uint8Array(buf);
       let bin = "";
       for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-      sendMsg({action:"upload_font", font_id:fid, font_name:f.name, font_b64:btoa(bin)});
+      const b64 = btoa(bin);
+      customFonts[fid] = {name: f.name, cssFamily: fam, b64};
+      saveCustomFontsStore();
+      if (target) {
+        target.font_id = fid;
+        if (scene.base && scene.base.builder === "music_plaque") {
+          scene.layers.filter(x => !x.hidden && x.type === "text").forEach(tl => { tl.font_id = fid; });
+        }
+      }
+      sendMsg({action:"upload_font", font_id:fid, font_name:f.name, font_b64:b64});
       refreshAll();
-      showStatus("✅ Font loaded: " + f.name, "ok");
+      showStatus("✅ Font installed & saved permanently: " + f.name, "ok");
     } catch (err) {
       showStatus("⚠️ Could not load font: " + err.message, "err");
     }
@@ -4839,108 +6000,706 @@ function request3DPreview(){
     if (l.type === "text" && !l.hidden && !l.font_id) {
       const r = rasterizeTextLayer(l);
       l.mask_b64 = r.mask_b64; l.mask_w = r.mask_w; l.mask_h = r.mask_h;
-      if (payload.base && payload.base.builder === "paracord_beads") l.char_masks = rasterizeCharMasksForText(l.text, l);
+      if (payload.base && (payload.base.builder === "paracord_beads" || payload.base.builder === "spinning_gear" || payload.base.builder === "flexi_name")) l.char_masks = rasterizeCharMasksForText(l.text, l);
     }
   });
   sendMsg({action:"preview_3d", scene:payload});
 }
 
+
+// =============================================================================
+// V4.0.0: Hardware-Accelerated WebGL2 3D Renderer + Gear Spin + Gallery + Auto Theme
+// =============================================================================
+let spinActive = false, spinAngle = 0, spinRaf = 0, flip45State = 1;
+let glCtx = null, glProg = null, glReady = false, glCanvas = null;
+
+function _initWebGL2(){
+  if (glReady) return glCtx;
+  glCanvas = document.getElementById("stage3d");
+  if (!glCanvas) return null;
+  try {
+    const gl = glCanvas.getContext("webgl2", {antialias:true, preserveDrawingBuffer:true}) || glCanvas.getContext("webgl", {antialias:true, preserveDrawingBuffer:true});
+    if (!gl) return null;
+    const vsSrc = `
+      attribute vec3 aPos;
+      attribute vec3 aNor;
+      uniform mat4 uMvp;
+      varying vec3 vNor;
+      void main(){
+        vNor = aNor;
+        gl_Position = uMvp * vec4(aPos, 1.0);
+      }`;
+    const fsSrc = `
+      precision mediump float;
+      uniform vec3 uCol;
+      varying vec3 vNor;
+      void main(){
+        vec3 n = normalize(vNor);
+        vec3 l1 = normalize(vec3(0.45, -0.55, 0.78));
+        vec3 l2 = normalize(vec3(-0.5, 0.4, 0.35));
+        float d1 = max(dot(n, l1), 0.0);
+        float d2 = max(dot(n, l2), 0.0) * 0.35;
+        vec3 h = normalize(l1 + vec3(0.0, 0.0, 1.0));
+        float spec = pow(max(dot(n, h), 0.0), 28.0) * 0.22;
+        vec3 col = uCol * (0.32 + 0.62 * d1 + d2) + vec3(spec);
+        gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+      }`;
+    const comp = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const p = gl.createProgram();
+    gl.attachShader(p, comp(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, comp(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return null;
+    glCtx = gl; glProg = p; glReady = true;
+    return gl;
+  } catch (e) { return null; }
+}
+
 function draw3DStage(){
   const cv = document.getElementById("stage3d");
-  const ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height;
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = "#080e1a"; ctx.fillRect(0, 0, W, H);
-  if (!preview3dData || !preview3dData.parts || !preview3dData.parts.length) {
-    ctx.fillStyle = "#94a3b8"; ctx.font = "13px system-ui,sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("Loading 3D preview...", W * 0.5, H * 0.5);
+  if (!cv) return;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const gl = _initWebGL2();
+  if (!gl) {
+    // Graceful Canvas2D fallback if WebGL is unavailable in headless/software WebView
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const W = cv.width, H = cv.height;
+    ctx.fillStyle = isLight ? "#f1f5f9" : "#080e1a"; ctx.fillRect(0, 0, W, H);
+    if (!preview3dData || !preview3dData.parts || !preview3dData.parts.length) return;
+    const bMin = preview3dData.bounds.min, bMax = preview3dData.bounds.max;
+    const cx = 0.5*(bMin[0]+bMax[0]), cy = 0.5*(bMin[1]+bMax[1]), cz = 0.5*(bMin[2]+bMax[2]);
+    const span = Math.max(25, bMax[0]-bMin[0], bMax[1]-bMin[1], bMax[2]-bMin[2]);
+    const sc = Math.min(W, H) * 0.66 / span * cam3d.zoom;
+    const cyaw = Math.cos(cam3d.yaw), syaw = Math.sin(cam3d.yaw);
+    const cpch = Math.cos(cam3d.pitch), spch = Math.sin(cam3d.pitch);
+    const proj = (x, y, z) => { const dx=x-cx, dy=y-cy, dz=z-cz; const x1=dx*cyaw-dy*syaw, y1=dx*syaw+dy*cyaw; return [W*0.5+x1*sc, H*0.52-(y1*spch+dz*cpch)*sc, y1*cpch-dz*spch]; };
+    const faces = [];
+    preview3dData.parts.forEach((p, pIdx) => {
+      const zOff = pIdx === 0 ? 0 : cam3d.explode * (0.4 + pIdx * 0.5);
+      const v = p.v, f = p.f, hx = p.hex || "#38BDF8";
+      const r0=parseInt(hx.slice(1,3),16)||120, g0=parseInt(hx.slice(3,5),16)||140, b0=parseInt(hx.slice(5,7),16)||180;
+      const pv = v.map(pt => proj(pt[0], pt[1], pt[2] + zOff));
+      for (let i=0; i<f.length; i++){
+        const a=f[i][0], b=f[i][1], c=f[i][2], pa=pv[a], pb=pv[b], pc=pv[c];
+        if ((pb[0]-pa[0])*(pc[1]-pa[1]) - (pb[1]-pa[1])*(pc[0]-pa[0]) > 0) continue;
+        faces.push({d:(pa[2]+pb[2]+pc[2])/3, p:[pa,pb,pc], col:`rgb(${r0},${g0},${b0})`});
+      }
+    });
+    faces.sort((a,b)=>b.d-a.d);
+    faces.forEach(fc => { ctx.beginPath(); ctx.moveTo(fc.p[0][0],fc.p[0][1]); ctx.lineTo(fc.p[1][0],fc.p[1][1]); ctx.lineTo(fc.p[2][0],fc.p[2][1]); ctx.closePath(); ctx.fillStyle=fc.col; ctx.fill(); });
+    const sx2 = (2.0 * sc) / W, sy2 = (2.0 * sc) / H;
+    const m00_2 = cyaw*sx2, m10_2 = -syaw*sx2, m20_2 = 0;
+    const m01_2 = syaw*spch*sy2, m11_2 = cyaw*spch*sy2, m21_2 = cpch*sy2;
+    _camProj = {W, H, cx, cy, cz, m00:m00_2, m10:m10_2, m20:m20_2, m01:m01_2, m11:m11_2, m21:m21_2, tx:-(m00_2*cx+m10_2*cy), ty:-(m01_2*cx+m11_2*cy+m21_2*cz)-0.04, spch, sx:sx2, sy:sy2};
+    draw3DOverlay();
     return;
   }
+
+  const W = cv.width, H = cv.height;
+  gl.viewport(0, 0, W, H);
+  if (isLight) gl.clearColor(0.945, 0.961, 0.976, 1.0);
+  else gl.clearColor(0.031, 0.055, 0.102, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  if (!preview3dData || !preview3dData.parts || !preview3dData.parts.length) return;
+
   const bMin = preview3dData.bounds.min, bMax = preview3dData.bounds.max;
-  const cx = 0.5 * (bMin[0] + bMax[0]), cy = 0.5 * (bMin[1] + bMax[1]), cz = 0.5 * (bMin[2] + bMax[2]);
-  const span = Math.max(25, bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]);
-  const sc = Math.min(W, H) * 0.66 / span * cam3d.zoom;
+  const cx = 0.5*(bMin[0]+bMax[0]), cy = 0.5*(bMin[1]+bMax[1]), cz = 0.5*(bMin[2]+bMax[2]);
+  const span = Math.max(25, bMax[0]-bMin[0], bMax[1]-bMin[1], bMax[2]-bMin[2]);
+  const asp = W / Math.max(1, H);
+  const s = (1.42 * cam3d.zoom) / span;
   const cyaw = Math.cos(cam3d.yaw), syaw = Math.sin(cam3d.yaw);
   const cpch = Math.cos(cam3d.pitch), spch = Math.sin(cam3d.pitch);
-  const proj = (x, y, z) => {
-    const dx = x - cx, dy = y - cy, dz = z - cz;
-    const x1 = dx * cyaw - dy * syaw;
-    const y1 = dx * syaw + dy * cyaw;
-    const y2 = y1 * cpch - dz * spch;
-    const z2 = y1 * spch + dz * cpch;
-    return [W * 0.5 + x1 * sc, H * 0.52 - z2 * sc, y2];
-  };
-  ctx.strokeStyle = "rgba(56,189,248,0.12)"; ctx.lineWidth = 1;
+  // Orthographic-like matrix with gentle depth mapping (column-major)
+  const sx = s / asp, sy = s, sz = 0.45 / span;
+  const m00 = cyaw*sx, m10 = -syaw*sx, m20 = 0;
+  const m01 = syaw*spch*sy, m11 = cyaw*spch*sy, m21 = cpch*sy;
+  const m02 = syaw*cpch*sz, m12 = cyaw*cpch*sz, m22 = -spch*sz;
+  const tx = -(m00*cx + m10*cy + m20*cz);
+  const ty = -(m01*cx + m11*cy + m21*cz);
+  const tz = -(m02*cx + m12*cy + m22*cz);
+  const mvp = new Float32Array([m00,m01,m02,0, m10,m11,m12,0, m20,m21,m22,0, tx,ty,tz,1]);
+  _camProj = {W, H, cx, cy, cz, m00, m10, m20, m01, m11, m21, tx, ty, spch, sx, sy};
+
+  gl.useProgram(glProg);
+  const uMvp = gl.getUniformLocation(glProg, "uMvp");
+  const uCol = gl.getUniformLocation(glProg, "uCol");
+  const aPos = gl.getAttribLocation(glProg, "aPos");
+  const aNor = gl.getAttribLocation(glProg, "aNor");
+  gl.uniformMatrix4fv(uMvp, false, mvp);
+  // Crisp Z=0 build-plate grid lines
   const gHalf = Math.ceil(span * 0.65 / 10) * 10;
+  const gVerts = [], gNors = [];
   for (let g = -gHalf; g <= gHalf; g += 10) {
-    const a = proj(cx + g, cy - gHalf, 0), b = proj(cx + g, cy + gHalf, 0);
-    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-    const c = proj(cx - gHalf, cy + g, 0), d = proj(cx + gHalf, cy + g, 0);
-    ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]); ctx.stroke();
+    gVerts.push(cx+g, cy-gHalf, 0, cx+g, cy+gHalf, 0, cx-gHalf, cy+g, 0, cx+gHalf, cy+g, 0);
+    gNors.push(0,0,1, 0,0,1, 0,0,1, 0,0,1);
   }
-  const lx = 0.38, ly = -0.52, lz = 0.76;
-  const faces = [];
+  const gpBuf = gl.createBuffer(), gnBuf = gl.createBuffer();
+  gl.uniform3f(uCol, isLight ? 0.62 : 0.22, isLight ? 0.70 : 0.36, isLight ? 0.80 : 0.52);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gpBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gVerts), gl.STREAM_DRAW);
+  gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gnBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gNors), gl.STREAM_DRAW);
+  gl.enableVertexAttribArray(aNor); gl.vertexAttribPointer(aNor, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.LINES, 0, gVerts.length / 3);
+  gl.deleteBuffer(gpBuf); gl.deleteBuffer(gnBuf);
+
+  const gCenters = (preview3dData.meta && preview3dData.meta.gear_centers) || [];
+  const pBuf = gl.createBuffer(), nBuf = gl.createBuffer();
+
   preview3dData.parts.forEach((p, pIdx) => {
+    const v = p.v, f = p.f;
+    if (!v || !f || !f.length) return;
     const zOff = pIdx === 0 ? 0 : cam3d.explode * (0.4 + pIdx * 0.5);
-    const v = p.v, f = p.f, hx = p.hex || "#38BDF8";
-    const r0 = parseInt(hx.slice(1,3),16)||120, g0 = parseInt(hx.slice(3,5),16)||140, b0 = parseInt(hx.slice(5,7),16)||180;
-    const pv = new Array(v.length);
-    for (let i = 0; i < v.length; i++) pv[i] = proj(v[i][0], v[i][1], v[i][2] + zOff);
+    const doSpin = spinActive && p.anim === "gears" && gCenters.length > 0;
+    const pos = new Float32Array(f.length * 9);
+    const nor = new Float32Array(f.length * 9);
+    let ptr = 0;
     for (let i = 0; i < f.length; i++) {
-      const a = f[i][0], b = f[i][1], c = f[i][2];
-      const pa = pv[a], pb = pv[b], pc = pv[c];
-      const ux = pb[0] - pa[0], uy = pb[1] - pa[1], vx = pc[0] - pa[0], vy = pc[1] - pa[1];
-      if (ux * vy - uy * vx > 0) continue;
-      const va = v[a], vb = v[b], vc = v[c];
-      const e1x = vb[0]-va[0], e1y = vb[1]-va[1], e1z = vb[2]-va[2];
-      const e2x = vc[0]-va[0], e2y = vc[1]-va[1], e2z = vc[2]-va[2];
-      let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
-      const nl = Math.hypot(nx, ny, nz) || 1;
-      nx /= nl; ny /= nl; nz /= nl;
-      const diff = Math.max(0.22, Math.min(1.0, 0.34 + 0.66 * Math.max(0, nx*lx + ny*ly + nz*lz)));
-      const depth = (pa[2] + pb[2] + pc[2]) / 3;
-      faces.push({d: depth, p: [pa, pb, pc], col: `rgb(${Math.round(r0*diff)},${Math.round(g0*diff)},${Math.round(b0*diff)})`});
+      let va = v[f[i][0]], vb = v[f[i][1]], vc = v[f[i][2]];
+      let ax=va[0], ay=va[1], az=va[2]+zOff;
+      let bx=vb[0], by=vb[1], bz=vb[2]+zOff;
+      let cx0=vc[0], cy0=vc[1], cz0=vc[2]+zOff;
+      if (doSpin) {
+        const mx = (ax+bx+cx0)/3;
+        let best = gCenters[0], bd = 1e9;
+        for (let g=0; g<gCenters.length; g++) { const d = Math.abs(mx - gCenters[g].x); if (d < bd) { bd = d; best = gCenters[g]; } }
+        const ang = spinAngle * best.dir, ca = Math.cos(ang), sa = Math.sin(ang);
+        const rx = (x,y) => [best.x + (x-best.x)*ca - (y-best.y)*sa, best.y + (x-best.x)*sa + (y-best.y)*ca];
+        [ax, ay] = rx(ax, ay); [bx, by] = rx(bx, by); [cx0, cy0] = rx(cx0, cy0);
+      }
+      const e1x=bx-ax, e1y=by-ay, e1z=bz-az, e2x=cx0-ax, e2y=cy0-ay, e2z=cz0-az;
+      let nx=e1y*e2z-e1z*e2y, ny=e1z*e2x-e1x*e2z, nz=e1x*e2y-e1y*e2x;
+      const nl = Math.hypot(nx, ny, nz) || 1; nx/=nl; ny/=nl; nz/=nl;
+      pos[ptr]=ax; pos[ptr+1]=ay; pos[ptr+2]=az; pos[ptr+3]=bx; pos[ptr+4]=by; pos[ptr+5]=bz; pos[ptr+6]=cx0; pos[ptr+7]=cy0; pos[ptr+8]=cz0;
+      nor[ptr]=nx; nor[ptr+1]=ny; nor[ptr+2]=nz; nor[ptr+3]=nx; nor[ptr+4]=ny; nor[ptr+5]=nz; nor[ptr+6]=nx; nor[ptr+7]=ny; nor[ptr+8]=nz;
+      ptr += 9;
     }
+    const hx = p.hex || "#38BDF8";
+    const r0 = (parseInt(hx.slice(1,3),16)||120)/255, g0 = (parseInt(hx.slice(3,5),16)||140)/255, b0 = (parseInt(hx.slice(5,7),16)||180)/255;
+    gl.uniform3f(uCol, r0, g0, b0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, pBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, nBuf); gl.bufferData(gl.ARRAY_BUFFER, nor, gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(aNor); gl.vertexAttribPointer(aNor, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, f.length * 3);
   });
-  faces.sort((a, b) => b.d - a.d);
-  for (let i = 0; i < faces.length; i++) {
-    const fc = faces[i];
-    ctx.beginPath();
-    ctx.moveTo(fc.p[0][0], fc.p[0][1]);
-    ctx.lineTo(fc.p[1][0], fc.p[1][1]);
-    ctx.lineTo(fc.p[2][0], fc.p[2][1]);
-    ctx.closePath();
-    ctx.fillStyle = fc.col; ctx.fill();
+  gl.deleteBuffer(pBuf); gl.deleteBuffer(nBuf);
+  draw3DOverlay();
+}
+
+function _tickSpin(){
+  if (!spinActive) return;
+  spinAngle += 0.04;
+  draw3DStage();
+  spinRaf = requestAnimationFrame(_tickSpin);
+}
+
+// Unified Template Gallery Catalog (26 templates)
+const GAL_ITEMS = [
+  {id:"spinning_gear", cat:"viral", tag:"NEW v4.0 · PIP", name:"Spinning Gear Name Keychain", desc:"Meshing involute gears on 45° V-groove print-in-place spindles."},
+  {id:"flexi_name", cat:"viral", tag:"NEW v4.0 · PIP", name:"Flexi Articulated Name Keychain", desc:"Print-in-place hinged name tiles that bend and fidget."},
+  {id:"dual_illusion", cat:"viral", tag:"NEW v4.0 · 3D", name:"Dual Name Illusion (Ambigram)", desc:"Reads Name A from +45° and Name B from -45°."},
+  {id:"layered_flower", cat:"keychain", tag:"NEW v4.0 · 3-Color", name:"Layered Flower Name Keychain", desc:"Boutique 3-layer floral halo keychain with raised name."},
+  {id:"layered_jersey", cat:"keychain", tag:"NEW v4.0 · 3-Color", name:"Sports Jersey Number Keychain", desc:"3-color jersey silhouette with custom number or name."},
+  {id:"music_plaque", cat:"signs", tag:"NEW v4.0 · QR", name:"Music / Wi-Fi QR Player Plaque", desc:"Scannable QR code + raised player controls + desk stand."},
+  {id:"keychain", cat:"keychain", tag:"Classic", name:"Keychain / Name Tag", desc:"Drag-and-drop name tag with NFC/magnet & loop."},
+  {id:"kc_bubble", cat:"keychain", tag:"Puffy 3D", name:"Bubble / Puffy 3D Keychain", desc:"Inflated 3D puffy letters with rounded silhouette."},
+  {id:"kc_monogram", cat:"keychain", tag:"Auto-Contour", name:"Monogram + Script Keychain", desc:"Auto sticker-outline contour around monogram & script."},
+  {id:"kc_standup", cat:"signs", tag:"3D Standing", name:"Stand-Up 3D Initial / Name", desc:"Thick self-standing 3D desk letters."},
+  {id:"kc_beads", cat:"keychain", tag:"Through-Hole", name:"Paracord Letter Beads", desc:"Individual letter cubes with Ø4.5mm paracord channel."},
+  {id:"pet_tag", cat:"keychain", tag:"Pet ID", name:"Pet Tag (Dog Bone)", desc:"Two-sided dog bone ID tag with phone number."},
+  {id:"cake_topper", cat:"signs", tag:"Party", name:"Cake Topper (Cloud)", desc:"Multicolor birthday cake topper with dual spikes."},
+  {id:"cake_wreath", cat:"signs", tag:"Party", name:"Cake Topper Wreath / Hoop", desc:"Circular hoop cake topper with centered text."},
+  {id:"cafe_qr", cat:"signs", tag:"Business", name:"Cafe / Wi-Fi QR + NFC Stand", desc:"Tabletop QR menu & Wi-Fi stand with NFC pocket."},
+  {id:"cafe_caddy", cat:"signs", tag:"Business", name:"Cafe Napkin & Sugar Caddy", desc:"Branded tabletop caddy for cafes & restaurants."},
+  {id:"sign", cat:"signs", tag:"Office", name:"Desk Name / RESERVADO Sign", desc:"Angled desk nameplate for offices and events."},
+  {id:"card_holder", cat:"signs", tag:"Office", name:"Business Card Holder", desc:"Custom branded desktop business card cradle."},
+  {id:"coaster", cat:"signs", tag:"Home", name:"Drink Coaster (+ Stacker)", desc:"Custom rimmed coaster with matching 4-coaster holder."},
+  {id:"bookmark", cat:"keychain", tag:"Reading", name:"Bookmark (Page Clip)", desc:"Thin flexible bookmark with integrated page clip."},
+  {id:"wall_art", cat:"signs", tag:"Decor", name:"Framed Wall Art / Panel", desc:"Multicolor framed wall sign with border rim."},
+  {id:"lightbox", cat:"boxes", tag:"LED", name:"LED Lightbox (Shell + Diffuser)", desc:"Hollow lightbox housing + snap-fit multicolor front."},
+  {id:"box_case", cat:"boxes", tag:"Storage", name:"Parametric Box + Snap-Fit Lid", desc:"Custom enclosure with flush multicolor lid."},
+  {id:"paper_embosser", cat:"stamps", tag:"Monochrome", name:"Paper Embosser (Male + Female)", desc:"Matching raised + recessed paper embossing plates."},
+  {id:"cookie_cutter", cat:"stamps", tag:"Kitchen", name:"Cookie Cutter + Fondant Stamp", desc:"Outer cutting blade + matching inner fondant stamp."},
+  {id:"rubber_stamp", cat:"stamps", tag:"Mirrored", name:"Rubber / TPU Stamp (Mirrored)", desc:"Auto-mirrored stamp pad for ink or wax sealing."},
+];
+
+function renderGallery(cat){
+  const grid = document.getElementById("galGrid");
+  if (!grid) return;
+  const list = cat === "all" ? GAL_ITEMS : GAL_ITEMS.filter(x => x.cat === cat);
+  grid.innerHTML = list.map(it => `<button type="button" class="gal-card" data-gid="${it.id}"><span class="gal-tag">${it.tag}</span><strong style="font-size:11.5px;">${it.name}</strong><span style="font-size:10px;opacity:.75;line-height:1.3;">${it.desc}</span></button>`).join("");
+  grid.querySelectorAll(".gal-card").forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.gid;
+      document.getElementById("galleryModal").classList.remove("show");
+      document.getElementById("tplSel").value = id;
+      pushUndo(); scene = makeTemplate(id); selId = null;
+      refreshAll(); syncAllQRs();
+      setViewMode("3d");
+    };
+  });
+}
+
+(function initV4UI(){
+  const btnGal = document.getElementById("btnGalleryModal");
+  const btnCloseGal = document.getElementById("btnCloseGal");
+  if (btnGal) btnGal.onclick = () => { renderGallery("all"); document.getElementById("galleryModal").classList.add("show"); };
+  if (btnCloseGal) btnCloseGal.onclick = () => document.getElementById("galleryModal").classList.remove("show");
+  document.querySelectorAll("#galCatBar button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#galCatBar button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      renderGallery(b.dataset.gcat);
+    };
+  });
+  const btnSpin = document.getElementById("btnSpinGears");
+  if (btnSpin) btnSpin.onclick = () => {
+    spinActive = !spinActive;
+    btnSpin.classList.toggle("active", spinActive);
+    if (spinActive) _tickSpin(); else cancelAnimationFrame(spinRaf);
+  };
+  const btnFlip = document.getElementById("btnFlip45");
+  if (btnFlip) btnFlip.onclick = () => {
+    flip45State = -flip45State;
+    cam3d.yaw = flip45State > 0 ? 0.785 : -0.785;
+    cam3d.pitch = 0.25;
+    draw3DStage();
+  };
+  // Adaptive Auto Light/Dark Theme (live OS/OrcaSlicer detection + manual Auto/Light/Dark switch)
+  const themeSel = document.getElementById("themeSel");
+  const _resolveTheme = (mode) => {
+    if (mode === "light" || mode === "dark") return mode;
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) return "light";
+    } catch (e) {}
+    return "dark";
+  };
+  window.applyAdaptiveTheme = (mode) => {
+    const m = mode || (themeSel ? themeSel.value : "auto");
+    document.documentElement.setAttribute("data-theme", _resolveTheme(m));
+    if (viewMode === "3d") draw3DStage();
+  };
+  if (themeSel) {
+    themeSel.onchange = () => window.applyAdaptiveTheme(themeSel.value);
+  }
+  if (window.matchMedia) {
+    try { window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (!themeSel || themeSel.value === "auto") window.applyAdaptiveTheme("auto"); }); } catch (e) {}
+  }
+  window.applyAdaptiveTheme("auto");
+})();
+
+function _layerTransform3D(){
+  const b = (scene && scene.base) || {};
+  const bld = b.builder || "plaque";
+  const isFd = (b.print_mode === "face_down");
+  if (bld === "cookie_cutter") return {ox: Number(b.w || 74) + 14.0, oy: 0.0, mx: -1};
+  if (bld === "box_case") return {ox: Number(b.w || 100) + 14.0, oy: 0.0, mx: -1};
+  if (bld === "lightbox") return {ox: Number(b.w || 100) + 14.0, oy: 0.0, mx: 1};
+  if (bld === "cafe_caddy") {
+    const cd = Math.max(48, Math.min(120, Number(b.box_depth || 68)));
+    const ch = Math.max(48, Number(b.h || 50));
+    return {ox: 0.0, oy: -(cd * 0.5 + ch * 0.5 + 14.0), mx: 1};
+  }
+  if (bld === "rubber_stamp" || isFd) return {ox: 0.0, oy: 0.0, mx: -1};
+  return {ox: 0.0, oy: 0.0, mx: 1};
+}
+
+function _layerOffsetXY3D(){
+  const t = _layerTransform3D();
+  return [t.ox, t.oy];
+}
+
+function _layerZPlane(l){
+  const b = (scene && scene.base) || {};
+  const bt = Number(b.t || 3.2);
+  if (b.builder === "cookie_cutter") return 5.0;
+  if (b.builder === "paper_embosser") return 4.4;
+  if (b.builder === "lightbox") return 1.9;
+  if (b.builder === "box_case") return 0.4;
+  if (b.builder === "layered_shape") return bt + Number(b.mid_h || 1.2) + 0.4;
+  if (b.builder === "music_plaque") return bt + (l && l.type === "qr" ? 0.8 : 0.3);
+  return bt + 0.3;
+}
+
+function worldToScreen3D(x, y, z){
+  if (!_camProj) return null;
+  const p = _camProj;
+  const ndcX = p.m00 * x + p.m10 * y + p.m20 * z + p.tx;
+  const ndcY = p.m01 * x + p.m11 * y + p.m21 * z + p.ty;
+  return [(ndcX * 0.5 + 0.5) * p.W, (0.5 - ndcY * 0.5) * p.H];
+}
+
+function screenToWorldXY3D(px, py, zPlane){
+  if (!_camProj) return null;
+  const p = _camProj;
+  const det = p.m00 * p.m11 - p.m10 * p.m01;
+  if (Math.abs(det) < 1e-7) return null;
+  const ndcX = (px / p.W) * 2.0 - 1.0;
+  const ndcY = 1.0 - (py / p.H) * 2.0;
+  const rx = ndcX - p.tx;
+  const ry = ndcY - p.ty - p.m21 * zPlane;
+  return [(p.m11 * rx - p.m10 * ry) / det, (-p.m01 * rx + p.m00 * ry) / det];
+}
+
+function _isLayerMovable3D(l){
+  if (!l || l.hidden) return false;
+  const bld = (scene && scene.base && scene.base.builder) || "plaque";
+  if (bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion") return false;
+  return true;
+}
+
+function _layerCornersWorld(l){
+  const hw = Math.max(4, Number(l.w || 16)) * 0.5;
+  const hh = Math.max(4, Number(l.h || 10)) * 0.5;
+  const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+  const rad = -((Number(l.rot || 0)) * mx * Math.PI / 180);
+  const ca = Math.cos(rad), sa = Math.sin(rad);
+  const lx = Number(l.x || 0) * mx + ox3, ly = Number(l.y || 0) + oy3;
+  const rotPt = (dx, dy) => [lx + dx * ca - dy * sa, ly + dx * sa + dy * ca];
+  return {
+    corners: [rotPt(-hw, hh), rotPt(hw, hh), rotPt(hw, -hh), rotPt(-hw, -hh)],
+    topMid: rotPt(0, hh),
+    rotDot: rotPt(0, hh + Math.max(5.5, hh * 0.35)),
+    center: [lx, ly],
+    z: _layerZPlane(l),
+  };
+}
+
+let _drag3Hud = null;
+let _snapGuides3D = {x: false, y: false};
+
+function draw3DOverlay(){
+  const ov = document.getElementById("stage3dOverlay");
+  if (!ov) return;
+  const ctx = ov.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, ov.width, ov.height);
+  if (!_camProj || !scene || !scene.layers) return;
+
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+
+  // Magnetic center snap guides while dragging in 3D
+  if (_snapGuides3D.x || _snapGuides3D.y) {
+    const bw = Number((scene.base && scene.base.w) || 80) * 0.65;
+    const bh = Number((scene.base && scene.base.h) || 60) * 0.65;
+    const zg = Number((scene.base && scene.base.t) || 3.2) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([5, 4]);
+    if (_snapGuides3D.x) {
+      const a = worldToScreen3D(0, -bh, zg), b = worldToScreen3D(0, bh, zg);
+      if (a && b) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+    }
+    if (_snapGuides3D.y) {
+      const a = worldToScreen3D(-bw, 0, zg), b = worldToScreen3D(bw, 0, zg);
+      if (a && b) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+    }
+    ctx.restore();
+  }
+
+  // Subtle grab-frame hints on movable layers when in Move 3D mode
+  if (tool3dMode === "move") {
+    scene.layers.forEach(ml => {
+      if (ml.id === selId || ml.id === hover3dId || !_isLayerMovable3D(ml)) return;
+      const g = _layerCornersWorld(ml);
+      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+      if (pts.every(Boolean)) {
+        ctx.save();
+        ctx.strokeStyle = isLight ? "rgba(2,132,199,0.28)" : "rgba(56,189,248,0.28)";
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        pts.slice(1).forEach(p => ctx.lineTo(p[0], p[1]));
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+    });
+  }
+
+  // Hover highlight
+  if (hover3dId && hover3dId !== selId && tool3dMode === "move") {
+    const hl = scene.layers.find(l => l.id === hover3dId);
+    if (_isLayerMovable3D(hl)) {
+      const g = _layerCornersWorld(hl);
+      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+      if (pts.every(Boolean)) {
+        ctx.save();
+        ctx.strokeStyle = isLight ? "rgba(2,132,199,0.75)" : "rgba(56,189,248,0.75)";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        pts.slice(1).forEach(p => ctx.lineTo(p[0], p[1]));
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // Selected layer 3D gizmo (quad + 4 resize corners + top rotation handle + live readout)
+  if (selId) {
+    const sl = scene.layers.find(l => l.id === selId);
+    if (_isLayerMovable3D(sl)) {
+      const g = _layerCornersWorld(sl);
+      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+      const tm = worldToScreen3D(g.topMid[0], g.topMid[1], g.z);
+      const rd = worldToScreen3D(g.rotDot[0], g.rotDot[1], g.z);
+      const ct = worldToScreen3D(g.center[0], g.center[1], g.z);
+      if (pts.every(Boolean)) {
+        ctx.save();
+        ctx.fillStyle = "rgba(56,189,248,0.10)";
+        ctx.strokeStyle = "#0ea5e9";
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        pts.slice(1).forEach(p => ctx.lineTo(p[0], p[1]));
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Rotation stem & handle
+        if (tm && rd) {
+          ctx.beginPath(); ctx.moveTo(tm[0], tm[1]); ctx.lineTo(rd[0], rd[1]); ctx.stroke();
+          ctx.beginPath(); ctx.arc(rd[0], rd[1], 6, 0, Math.PI * 2);
+          ctx.fillStyle = "#f59e0b"; ctx.fill();
+          ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.8; ctx.stroke();
+        }
+
+        // 4 Corner resize handles
+        pts.forEach(p => {
+          ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = "#0284c7";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.rect(p[0] - 4.5, p[1] - 4.5, 9, 9);
+          ctx.fill(); ctx.stroke();
+        });
+
+        // Live floating badge while dragging/moving/resizing/rotating
+        if (_drag3Hud && ct) {
+          ctx.font = "600 11px system-ui,sans-serif";
+          const tw = ctx.measureText(_drag3Hud).width + 14;
+          const bx = Math.max(8, Math.min(ov.width - tw - 8, ct[0] - tw * 0.5));
+          const by = Math.max(8, ct[1] - 32);
+          ctx.fillStyle = "rgba(15,23,42,0.88)";
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(bx, by, tw, 22, 6); else ctx.rect(bx, by, tw, 22);
+          ctx.fill();
+          ctx.fillStyle = "#f8fafc";
+          ctx.textAlign = "center"; ctx.textBaseline = "middle";
+          ctx.fillText(_drag3Hud, bx + tw * 0.5, by + 11);
+        }
+        ctx.restore();
+      }
+    }
   }
 }
 
-(function init3DOrbit(){
+(function init3DInteractive(){
   const cv = document.getElementById("stage3d");
+  if (!cv) return;
   let drag3 = null;
-  cv.addEventListener("pointerdown", ev => { drag3 = {x: ev.clientX, y: ev.clientY, yaw: cam3d.yaw, pitch: cam3d.pitch}; cv.setPointerCapture(ev.pointerId); });
-  cv.addEventListener("pointermove", ev => {
-    if (!drag3) return;
-    cam3d.yaw = drag3.yaw + (ev.clientX - drag3.x) * 0.01;
-    cam3d.pitch = Math.max(-1.45, Math.min(1.45, drag3.pitch + (ev.clientY - drag3.y) * 0.01));
-    draw3DStage();
+
+  function _canvasPt(ev){
+    const r = cv.getBoundingClientRect();
+    return [(ev.clientX - r.left) * (cv.width / Math.max(1, r.width)), (ev.clientY - r.top) * (cv.height / Math.max(1, r.height))];
+  }
+
+  function _hitTest3D(px, py){
+    if (!_camProj || !scene || !scene.layers || tool3dMode !== "move") return null;
+    if (selId) {
+      const sl = scene.layers.find(l => l.id === selId);
+      if (_isLayerMovable3D(sl)) {
+        const g = _layerCornersWorld(sl);
+        const rd = worldToScreen3D(g.rotDot[0], g.rotDot[1], g.z);
+        if (rd && Math.hypot(px - rd[0], py - rd[1]) <= 12) return {mode: "rotate", layer: sl};
+        const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+        for (let i = 0; i < pts.length; i++) {
+          if (pts[i] && Math.hypot(px - pts[i][0], py - pts[i][1]) <= 11) return {mode: "resize", layer: sl, corner: i};
+        }
+      }
+    }
+    for (let i = scene.layers.length - 1; i >= 0; i--) {
+      const l = scene.layers[i];
+      if (!_isLayerMovable3D(l)) continue;
+      const wpt = screenToWorldXY3D(px, py, _layerZPlane(l));
+      if (!wpt) continue;
+      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+      const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
+      const rad = (Number(l.rot || 0)) * Math.PI / 180;
+      const ca = Math.cos(rad), sa = Math.sin(rad);
+      const lx = dx * ca - dy * sa, ly = dx * sa + dy * ca;
+      const hw = Math.max(4, Number(l.w || 16)) * 0.5 + 2.5;
+      const hh = Math.max(4, Number(l.h || 10)) * 0.5 + 2.5;
+      if (Math.abs(lx) <= hw && Math.abs(ly) <= hh) return {mode: "move", layer: l};
+    }
+    return null;
+  }
+
+  cv.addEventListener("contextmenu", ev => ev.preventDefault());
+
+  cv.addEventListener("pointerdown", ev => {
+    const [px, py] = _canvasPt(ev);
+    const forceOrbit = (ev.button === 2 || ev.button === 1 || ev.altKey || tool3dMode === "orbit");
+    const hit = forceOrbit ? null : _hitTest3D(px, py);
+    cv.setPointerCapture(ev.pointerId);
+
+    if (hit) {
+      const l = hit.layer;
+      if (selId !== l.id) { selId = l.id; renderInspector(); renderLayersList(); }
+      const zP = _layerZPlane(l);
+      const wpt = screenToWorldXY3D(px, py, zP) || [Number(l.x || 0), Number(l.y || 0)];
+      drag3 = {
+        mode: hit.mode,
+        layer: l,
+        zP,
+        startWX: wpt[0], startWY: wpt[1],
+        origX: Number(l.x || 0), origY: Number(l.y || 0),
+        origW: Number(l.w || 16), origH: Number(l.h || 10),
+        origRot: Number(l.rot || 0),
+        moved: false,
+      };
+      cv.style.cursor = hit.mode === "move" ? "grabbing" : (hit.mode === "rotate" ? "crosshair" : "nwse-resize");
+      draw3DOverlay();
+    } else {
+      drag3 = {mode: "orbit", x: ev.clientX, y: ev.clientY, yaw: cam3d.yaw, pitch: cam3d.pitch, moved: false};
+      cv.style.cursor = "grabbing";
+    }
   });
-  cv.addEventListener("pointerup", () => { drag3 = null; });
-  cv.addEventListener("wheel", ev => { ev.preventDefault(); cam3d.zoom = Math.max(0.35, Math.min(3.5, cam3d.zoom * (ev.deltaY > 0 ? 0.92 : 1.08))); draw3DStage(); }, {passive:false});
+
+  cv.addEventListener("pointermove", ev => {
+    const [px, py] = _canvasPt(ev);
+    if (!drag3) {
+      const hit = _hitTest3D(px, py);
+      const newHov = hit ? hit.layer.id : null;
+      if (newHov !== hover3dId) { hover3dId = newHov; draw3DOverlay(); }
+      cv.style.cursor = !hit ? "grab" : (hit.mode === "move" ? "move" : (hit.mode === "rotate" ? "crosshair" : "nwse-resize"));
+      return;
+    }
+
+    if (drag3.mode === "orbit") {
+      const dx = ev.clientX - drag3.x, dy = ev.clientY - drag3.y;
+      if (Math.hypot(dx, dy) > 3) drag3.moved = true;
+      cam3d.yaw = drag3.yaw + dx * 0.01;
+      cam3d.pitch = Math.max(-1.55, Math.min(1.56, drag3.pitch + dy * 0.01));
+      draw3DStage();
+      return;
+    }
+
+    const l = drag3.layer;
+    const wpt = screenToWorldXY3D(px, py, drag3.zP);
+    if (!wpt) return;
+    drag3.moved = true;
+
+    if (drag3.mode === "move") {
+      const {mx} = _layerTransform3D();
+      let nx = drag3.origX + (wpt[0] - drag3.startWX) * mx;
+      let ny = drag3.origY + (wpt[1] - drag3.startWY);
+      _snapGuides3D = {x: false, y: false};
+      if (snapOn) {
+        if (Math.abs(nx) < 1.3) { nx = 0; _snapGuides3D.x = true; }
+        if (Math.abs(ny) < 1.3) { ny = 0; _snapGuides3D.y = true; }
+      }
+      l.x = Math.round(nx * 10) / 10;
+      l.y = Math.round(ny * 10) / 10;
+      _drag3Hud = `X: ${l.x.toFixed(1)}  Y: ${l.y.toFixed(1)} mm`;
+    } else if (drag3.mode === "resize") {
+      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+      const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
+      const rad = (Number(l.rot || 0)) * Math.PI / 180;
+      const ca = Math.cos(rad), sa = Math.sin(rad);
+      const lx = Math.abs(dx * ca - dy * sa) * 2.0;
+      const ly = Math.abs(dx * sa + dy * ca) * 2.0;
+      if (l.type === "qr" || l.type === "loop" || l.type === "icon") {
+        const s = Math.max(6, Math.min(140, Math.round(Math.max(lx, ly) * 10) / 10));
+        l.w = s; l.h = s;
+        if (l.type === "loop") l.od = s;
+      } else {
+        l.w = Math.max(6, Math.min(200, Math.round(lx * 10) / 10));
+        l.h = Math.max(4, Math.min(160, Math.round(ly * 10) / 10));
+      }
+      _drag3Hud = `${l.w.toFixed(1)} × ${l.h.toFixed(1)} mm`;
+    } else if (drag3.mode === "rotate") {
+      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+      let deg = Math.atan2((wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, wpt[1] - (Number(l.y || 0) + oy3)) * 180 / Math.PI;
+      if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
+      l.rot = Math.round(deg);
+      _drag3Hud = `${l.rot}°`;
+    }
+
+    draw3DOverlay();
+    schedule3DRebuild(180);
+  });
+
+  cv.addEventListener("pointerup", () => {
+    if (!drag3) return;
+    const wasMode = drag3.mode;
+    const didMove = drag3.moved;
+    drag3 = null;
+    _drag3Hud = null;
+    _snapGuides3D = {x: false, y: false};
+    cv.style.cursor = "grab";
+    if (wasMode === "orbit" && !didMove) {
+      if (selId !== null) { selId = null; renderInspector(); renderLayersList(); draw3DOverlay(); }
+    } else if (wasMode !== "orbit" && didMove) {
+      pushUndo();
+      renderInspector();
+      draw3DOverlay();
+      request3DPreview();
+    } else {
+      draw3DOverlay();
+    }
+  });
+
+  cv.addEventListener("wheel", ev => {
+    ev.preventDefault();
+    cam3d.zoom = Math.max(0.35, Math.min(3.5, cam3d.zoom * (ev.deltaY > 0 ? 0.92 : 1.08)));
+    draw3DStage();
+  }, {passive: false});
+
+  window.addEventListener("keydown", ev => {
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (!selId || !scene || !scene.layers) return;
+    const l = scene.layers.find(x => x.id === selId);
+    if (!_isLayerMovable3D(l)) return;
+    const step = ev.shiftKey ? 2.0 : 0.5;
+    if (ev.key === "ArrowLeft") { ev.preventDefault(); l.x = Math.round((l.x - step) * 10) / 10; }
+    else if (ev.key === "ArrowRight") { ev.preventDefault(); l.x = Math.round((l.x + step) * 10) / 10; }
+    else if (ev.key === "ArrowUp") { ev.preventDefault(); l.y = Math.round((l.y + step) * 10) / 10; }
+    else if (ev.key === "ArrowDown") { ev.preventDefault(); l.y = Math.round((l.y - step) * 10) / 10; }
+    else if (ev.key === "Delete" || ev.key === "Backspace") {
+      ev.preventDefault();
+      scene.layers = scene.layers.filter(x => x.id !== selId);
+      selId = null;
+      pushUndo(); refreshAll(); return;
+    } else return;
+    draw3DOverlay(); renderInspector(); schedule3DRebuild(120);
+  });
 })();
 
 function setViewMode(m){
-  viewMode = m;
-  document.getElementById("btnView2D").classList.toggle("active", m === "2d");
-  document.getElementById("btnView3D").classList.toggle("active", m === "3d");
-  document.getElementById("stage").style.display = m === "2d" ? "block" : "none";
-  document.getElementById("stage3d").style.display = m === "3d" ? "block" : "none";
-  document.getElementById("bar3d").classList.toggle("show", m === "3d");
-  document.getElementById("hudInfo").textContent = m === "3d" ? "Drag to orbit 3D · Scroll to zoom · Explode Z to inspect layers" : "Click to select · Drag to move · Corner to resize · Top dot to rotate";
-  if (m === "3d") request3DPreview();
-  else drawStage();
+  viewMode = "3d";
+  const st2 = document.getElementById("stage"); if (st2) st2.style.display = "none";
+  const st3 = document.getElementById("stage3d"); if (st3) st3.style.display = "block";
+  const b3 = document.getElementById("bar3d"); if (b3) b3.classList.add("show");
+  if (typeof updateSidebarCapabilities === "function") updateSidebarCapabilities();
+  request3DPreview();
 }
-document.getElementById("btnView2D").onclick = () => setViewMode("2d");
-document.getElementById("btnView3D").onclick = () => setViewMode("3d");
+const _bMove3 = document.getElementById("btnToolMove3D");
+const _bOrb3 = document.getElementById("btnToolOrbit3D");
+if (_bMove3 && _bOrb3) {
+  _bMove3.onclick = () => { tool3dMode = "move"; _bMove3.classList.add("active"); _bOrb3.classList.remove("active"); setViewMode("3d"); };
+  _bOrb3.onclick = () => { tool3dMode = "orbit"; _bOrb3.classList.add("active"); _bMove3.classList.remove("active"); hover3dId = null; draw3DOverlay(); setViewMode("3d"); };
+}
+const _bV2 = document.getElementById("btnView2D"); if (_bV2) _bV2.onclick = () => setViewMode("3d");
+const _bV3 = document.getElementById("btnView3D"); if (_bV3) _bV3.onclick = () => setViewMode("3d");
 document.getElementById("btnRef3D").onclick = () => request3DPreview();
 document.getElementById("explodeZ").oninput = e => { cam3d.explode = parseFloat(e.target.value) || 0; draw3DStage(); };
 document.querySelectorAll("#bar3d [data-cam]").forEach(b => {
@@ -4948,10 +6707,10 @@ document.querySelectorAll("#bar3d [data-cam]").forEach(b => {
     document.querySelectorAll("#bar3d [data-cam]").forEach(x => x.classList.remove("active"));
     b.classList.add("active");
     const c = b.getAttribute("data-cam");
-    if (c === "orbit") { cam3d.yaw = -0.62; cam3d.pitch = 0.58; }
-    else if (c === "top") { cam3d.yaw = 0.0; cam3d.pitch = 1.45; }
+    if (c === "orbit") { cam3d.yaw = -0.28; cam3d.pitch = 0.92; }
+    else if (c === "top") { cam3d.yaw = 0.0; cam3d.pitch = 1.56; }
     else if (c === "front") { cam3d.yaw = 0.0; cam3d.pitch = 0.05; }
-    else if (c === "bottom") { cam3d.yaw = 0.0; cam3d.pitch = -1.45; }
+    else if (c === "bottom") { cam3d.yaw = 0.0; cam3d.pitch = -1.55; }
     draw3DStage();
   };
 });
@@ -5121,6 +6880,7 @@ function onHostMessage(raw){
   if (d.type === "qr_ready" && d.ok) {
     qrCache[d.layer_id] = {size: d.size, rows: d.rows};
     drawStage();
+    schedule3DRebuild(60);
   } else if (d.type === "img_ready" && d.ok && d.prev_b64) {
     const bin = atob(d.prev_b64); const arr = new Uint8ClampedArray(bin.length);
     for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
@@ -5129,6 +6889,7 @@ function onHostMessage(raw){
     imgPrevCache[d.img_id] = c;
     showStatus("✅ Image loaded (" + (d.palette ? d.palette.length : 0) + " colors · BG removed)", "ok");
     drawStage();
+    request3DPreview();
   } else if (d.type === "export_ready" && d.ok) {
     const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -5140,11 +6901,30 @@ function onHostMessage(raw){
     showStatus("✅ " + msg, "ok");
     showToast("<b>Export Complete!</b><br>" + msg);
   } else if (d.type === "preview_3d_ready" && d.ok) {
+    const wt = document.getElementById("wtBadge");
+    if (wt) wt.textContent = (d.open_edges === 0 ? "WATERTIGHT · 0 open" : ("OPEN EDGES: " + d.open_edges));
+    if (d.bounds && d.bounds.min && d.bounds.max) {
+      const hd = document.getElementById("hudDim");
+      if (hd) {
+        const dx = (d.bounds.max[0]-d.bounds.min[0]).toFixed(1);
+        const dy = (d.bounds.max[1]-d.bounds.min[1]).toFixed(1);
+        const dz = (d.bounds.max[2]-d.bounds.min[2]).toFixed(1);
+        hd.textContent = `${dx} × ${dy} × ${dz} mm`;
+      }
+    }
+    const bldNow = (scene.base && scene.base.builder) || "plaque";
+    const bs = document.getElementById("btnSpinGears"); if (bs) bs.style.display = bldNow === "spinning_gear" ? "inline-flex" : "none";
+    const bf = document.getElementById("btnFlip45"); if (bf) bf.style.display = bldNow === "dual_illusion" ? "inline-flex" : "none";
+    const sgb = document.getElementById("swapGuideBox");
+    if (sgb && d.layer_swaps && d.layer_swaps.length) {
+      sgb.style.display = "flex";
+      sgb.innerHTML = "<strong>1-Nozzle Swaps (0.20mm):</strong> " + d.layer_swaps.map(s => `<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:8px;height:8px;border-radius:50%;background:${s.hex};border:1px solid #94a3b8;display:inline-block;"></span>L${s.layer} (${s.z_mm}mm)</span>`).join(" · ");
+    }
     preview3dData = d;
     draw3DStage();
     showStatus("✅ 3D Preview (" + d.parts.length + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)", "ok");
   } else if (d.type === "font_ready" && d.ok) {
-    showStatus("✅ Font synced for 3D extrusion: " + d.font_name, "ok");
+    showStatus("✅ Font synced for 3D extrusion: " + d.font_name, "ok"); request3DPreview();
   } else if (d.type === "error") {
     showStatus("⚠️ " + d.message, "err");
   }
@@ -5152,10 +6932,14 @@ function onHostMessage(raw){
 if (window.orca && typeof window.orca.onMessage === "function") window.orca.onMessage(onHostMessage);
 window.__orca_on_message = onHostMessage;
 
-// Boot with Keychain Starter Template
-scene = makeTemplate("keychain");
+// Boot directly in Interactive 3D Studio with Flagship Template
+scene = makeTemplate("spinning_gear");
+const _tplBoot = document.getElementById("tplSel");
+if (_tplBoot) _tplBoot.value = "spinning_gear";
 syncAllQRs();
 refreshAll();
+setViewMode("3d");
+loadSavedFonts();
 </script></body></html>
 """
 
@@ -5251,7 +7035,7 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
 </div>
 <script>
 const INIT_CFG = __INIT_CFG__;
-function applyTheme(t){
+function applyTheme(t){ if (window.applyAdaptiveTheme && (t === "light" || t === "dark")) { const ts = document.getElementById("themeSel"); if (!ts || ts.value === "auto") window.applyAdaptiveTheme(t); } 
   if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
   else document.documentElement.removeAttribute("data-theme");
 }
@@ -5417,7 +7201,30 @@ def _run_self_test() -> None:
     p3d_json = json.dumps(p3d_resp)
     assert p3d_resp.get("ok") and len(p3d_resp.get("parts", [])) >= 2 and len(p3d_json) > 100, "preview_3d failed"
     print(f"  [PASS] v35_preview_3d_json: {len(p3d_resp['parts'])} parts, {len(p3d_json)} B JSON")
-    print(f"=== ALL 16 NATIVE UNIFIED TESTS PASSED in {(time.perf_counter()-t0)*1000:.1f} ms ===")
+        # V4.0.0 Viral Parametric Builders self-tests (17..22)
+    for b_name, sc_v4 in [
+        ("spinning_gear", {"title": "sg_test", "base": {"builder": "spinning_gear", "gear_teeth": 12, "gear_mod": 1.65, "hub_clearance": 0.30, "color": "#7C3AED", "gear_color": "#F59E0B"}, "layers": [{"type": "text", "text": "ARTHUR", "color": "#FFFFFF", "z_h": 1.0, "char_masks": {"A": {"b64": "", "w": 0, "h": 0}}}]}),
+        ("flexi_name", {"title": "fn_test", "base": {"builder": "flexi_name", "tile_w": 16.0, "tile_h": 18.0, "hub_clearance": 0.35, "color": "#0EA5E9"}, "layers": [{"type": "text", "text": "ORCA", "color": "#FFFFFF", "z_h": 1.0}]}),
+        ("dual_illusion", {"title": "di_test", "base": {"builder": "dual_illusion", "text_b": "LIFE", "color": "#0F172A"}, "layers": [{"type": "text", "text": "LOVE", "color": "#F59E0B"}]}),
+        ("layered_shape", {"title": "ls_test", "base": {"builder": "layered_shape", "shape": "flower", "w": 64.0, "h": 52.0, "color": "#EC4899", "mid_color": "#FDF2F8"}, "layers": [{"type": "text", "text": "SOPHIA", "color": "#831843"}]}),
+        ("music_plaque", {"title": "mp_test", "base": {"builder": "music_plaque", "w": 86.0, "h": 118.0, "color": "#0F172A", "pad_color": "#FFFFFF", "accent_color": "#22C55E", "accessory": "stand"}, "layers": [{"type": "qr", "qr_text": "WIFI:T:WPA;S:SevenLabs;P:12345678;;"}, {"type": "text", "text": "OUR SONG"}, {"type": "text", "text": "SEVENLABS"}]}),
+    ]:
+        pts_v4, pal_v4 = CustomizerV3Engine.build_scene(sc_v4, {}, {})
+        oe_v4 = sum(p["mesh"].count_open_edges() for p in pts_v4)
+        tt_v4 = sum(len(p["mesh"].tris) for p in pts_v4)
+        raw_v4 = CustomizerV3Engine.export_3mf_bytes(pts_v4, pal_v4, title=b_name)
+        assert tt_v4 > 50 and oe_v4 == 0 and len(raw_v4) > 500, f"V4 test failed for {b_name}: tris={tt_v4}, oe={oe_v4}"
+        swaps_v4 = V4ParametricProductBuilders.compute_layer_swap_guide(pts_v4)
+        assert len(swaps_v4) >= 1, f"No swap guide for {b_name}"
+        print(f"  [PASS] v4 {b_name}: parts={len(pts_v4)}, tris={tt_v4}, open_edges={oe_v4}, 3mf={len(raw_v4)}B, swaps={len(swaps_v4)}")
+    # Test Batch 3MF with spinning_gear (3 names)
+    raw_b, pcnt_b, tris_b, oe_b = CustomizerV3Engine.build_batch_3mf(
+        {"title": "sg_batch", "base": {"builder": "spinning_gear", "gear_teeth": 12, "gear_mod": 1.65, "hub_clearance": 0.30, "color": "#7C3AED", "gear_color": "#F59E0B"}, "layers": [{"type": "text", "text": "ARTHUR", "color": "#FFFFFF"}]},
+        ["ANA", "LEO", "MAX"], {}, {},
+    )
+    assert pcnt_b == 9 and oe_b == 0 and len(raw_b) > 1000, f"Batch spinning_gear failed: pcnt={pcnt_b}, oe={oe_b}"
+    print(f"  [PASS] v4 spinning_gear Batch (3 names): parts={pcnt_b}, tris={tris_b}, open_edges={oe_b}, 3mf={len(raw_b)}B")
+    print("ALL 22/22 SELF-TESTS PASSED!")
 
 
 if __name__ == "__main__":

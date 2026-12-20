@@ -1,5 +1,30 @@
 # Changelog
 
+## [4.0.0] - 2026-12-20
+### Added
+- **Unified Native 3D-First Studio (26 Templates)**: Hardware-accelerated WebGL2 3D viewport (`3/4 View`, `Top`, `Front`, `Bottom PEI`, `Explode Z`, `Spin Gears`, `Flip ±45°`) is now the default editor across all 26 templates—no 2D/3D mode split.
+- **Direct 3D Manipulation & Real-Time Updates**: Click-select, drag-move, corner-resize, top-handle rotate, magnetic center snap, and keyboard arrow nudging (`0.5 mm` / `2 mm`) directly over the 3D model with automatic live mesh regeneration on every change.
+- **5 New Viral Parametric 3D Builders**:
+  - **Spinning Gear Name Keychain (45° V-Groove PIP)**: Print-in-place involute gears with configurable teeth, module, hub clearance, and up to 14 characters.
+  - **Flexi Articulated Name Keychain (PIP)**: Print-in-place articulated letter links with up to 16 characters.
+  - **Dual Name Illusion (Flip Ambigram)**: Two-word 45° optical illusion sign with grounded 4× diagonal-bridged glyphs and zero floating fragments.
+  - **Layered Shape Keychains**: Multi-tier Flower, Paw, Sports Jersey, Heart, and Star keychains.
+  - **Music / Wi-Fi QR Player Plaque**: Dual-mode plaque with **Music Player** (draggable timeline progress slider, Play/Pause/None center button, Prev/Next toggle) and **Wi-Fi Network Sign** (auto-encodes `WIFI:T:...;S:...;P:...;;` and hides player controls).
+- **Bit-Exact ISO/IEC 18004 QR Code Extrusion**: Run-merged box geometry with full 4-module white Quiet Zone for instant smartphone scanning (YouTube URLs, Wi-Fi credentials, vCards, menus).
+- **Persistent Custom Font Library (`.TTF` / `.OTF`)**: Installed custom fonts persist in `localStorage` across sessions, auto-load on startup, sync natively to `fonttools`, and appear under **Installed Custom Fonts** across all 26 modules until removed.
+- **Contextual Left Sidebar**: Each of the 26 modules automatically enables only compatible elements (`Text`, `Image`, `QR Code`, `Icon`, `Shape/Hole`, `Loop`, `Hole`, `NFC / Mag`).
+- **Adaptive Auto Light / Dark Theme** + **1-Nozzle Swap Layer Guide (`0.20 mm`)** + **60-Item Batch `.3MF` Auto-Nest (`rectpack`)**.
+
+### Fixed
+- Fixed Cake Topper missing base & stakes (`cake_stake`), Heart base (`heart_poly`), and Paw shape (`paw`) polygon winding in `manifold3d` (all 20 base and special polygons now strictly CCW and Shapely-validated).
+- Added vertical internal support spine to Cake Topper Wreath / Hoop so crown and text layers remain 100% fused to the hoop with zero floating islands.
+- Fixed 3D gizmo offset and X-mirroring alignment on side-by-side and mirrored builders (`Cookie Cutter + Fondant Stamp`, `Parametric Box + Snap-Fit Lid`, `LED Lightbox`, `Café Napkin Caddy`, `Rubber Stamp`, and `Face-Down PEI`).
+- Fixed `manifold3d` read-only NumPy vertex buffer error (`MeshData.from_manifold` writable copy) and raised 3D preview triangle cap (`35,000` tris) to eliminate letter voxel collapse.
+
+### Known Print Limitations
+- **Spinning Gear & Flexi PIP Keychains**: Designed for `0.4 mm` nozzle / `0.20 mm` layer height with `0.30 mm` default hub clearance; poorly calibrated flow or elephant's foot may require increasing clearance by `+0.05–0.10 mm` or enabling elephant-foot compensation.
+- **Scannable 3D QR Codes**: Use high-contrast filament pairs (e.g., matte black on matte white) and keep QR width `>= 36 mm` for reliable camera autofocus.
+
 ## [3.5.0] - 2026-12-13
 ### Added
 - **Interactive Real 3D Viewport**: Shaded 3D orbit canvas (`Orbit`, `Top`, `Front`, `Bottom PEI`, scroll zoom, `Z = 0` build plate grid, and **Explode Z** layer inspector).
