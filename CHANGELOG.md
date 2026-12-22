@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.1.0] - 2026-12-21
+- **Zero-Popup Runtime Hardening:** Preloaded `copy`, `encodings.cp437`, and `xml.etree.ElementTree` at module startup (alongside `numpy.ma`) to guarantee 0 runtime filesystem `open` audit hooks across all 26 parametric templates and `.3mf` exports.
+
+
 ## [4.0.0] - 2026-12-20
 ### Added
 - **Unified Native 3D-First Studio (26 Templates)**: Hardware-accelerated WebGL2 3D viewport (`3/4 View`, `Top`, `Front`, `Bottom PEI`, `Explode Z`, `Spin Gears`, `Flip ±45°`) is now the default editor across all 26 templates—no 2D/3D mode split.

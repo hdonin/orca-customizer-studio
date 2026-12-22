@@ -5,10 +5,10 @@
 # name = "Orca Customizer Studio"
 # description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno, rectpack, orjson & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
 # author = "sevenlabs3d"
-# version = "4.0.0"
+# version = "4.1.0"
 # ///
 """
-Orca Customizer Studio — v4.0.0 (by sevenlabs3d)
+Orca Customizer Studio — v4.1.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -17,6 +17,9 @@ Zero open edges, zero coordinate collisions, strictly Low risk.
 from __future__ import annotations
 
 import base64
+import copy as _copy  # noqa: F401
+import encodings.cp437 as _cp437  # noqa: F401
+import xml.etree.ElementTree as _ET  # noqa: F401
 import collections
 import io
 import json
@@ -114,7 +117,7 @@ def _fast_loads(raw: Any) -> Any:
     return raw
 
 
-PLUGIN_VERSION = "4.0.0"
+PLUGIN_VERSION = "4.1.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -3589,6 +3592,96 @@ class CustomizerV3Engine:
         return raw, tot_parts, tot_tris, tot_oe
 
     @staticmethod
+    def _build_live_project_settings(clean_pal: Sequence[str]) -> Optional[str]:
+        """Build a valid OrcaSlicer Metadata/project_settings.config cloned from the user's
+        active printer/process/filament presets (read-only via orca.host.preset_bundle()),
+        overriding ONLY filament_colour to match the studio palette so opening the 3MF
+        keeps the user's real printer, line widths, and G-code intact with zero errors."""
+        if not orca or not hasattr(orca, "host"):
+            return None
+        try:
+            bundle = orca.host.preset_bundle()
+            if bundle is None:
+                return None
+            n_col = max(1, len(clean_pal))
+            fil_names = list(bundle.current_filament_preset_names() or [])
+            orig_fil_n = len(fil_names)
+            cfg: Dict[str, Any] = {}
+            for k in (bundle.full_config_keys() or []):
+                try:
+                    v = bundle.full_config_value(k)
+                except Exception:
+                    continue
+                if v is None:
+                    continue
+                if isinstance(v, (list, tuple)):
+                    lst = [str(x) for x in v]
+                    # Pad/resize per-filament arrays to match the exported palette count
+                    if orig_fil_n > 0 and len(lst) == orig_fil_n and (
+                        k.startswith("filament_")
+                        or k.startswith("hot_plate_")
+                        or k.startswith("cool_plate_")
+                        or k.startswith("eng_plate_")
+                        or k.startswith("textured_plate_")
+                        or k.startswith("nozzle_temperature")
+                        or k.startswith("fan_")
+                        or k.startswith("overhang_fan_")
+                        or k.startswith("close_fan_")
+                        or k.startswith("full_fan_")
+                        or k.startswith("slow_down_")
+                        or k.startswith("reduce_fan_")
+                        or k.startswith("additional_cooling_")
+                        or k.startswith("pressure_advance")
+                        or k.startswith("enable_pressure_advance")
+                        or k.startswith("activate_air_filtration")
+                        or k.startswith("during_print_exhaust_")
+                        or k.startswith("complete_print_exhaust_")
+                        or k.startswith("chamber_temperature")
+                        or k.startswith("default_filament_")
+                        or k.startswith("compatible_printers")
+                        or k in ("temperature_vitrification", "required_nozzle_HRC")
+                    ):
+                        if len(lst) < n_col:
+                            lst = lst + [lst[-1]] * (n_col - len(lst))
+                        elif len(lst) > n_col:
+                            lst = lst[:n_col]
+                    cfg[k] = lst
+                elif isinstance(v, bool):
+                    cfg[k] = "1" if v else "0"
+                else:
+                    cfg[k] = str(v)
+            if not cfg:
+                return None
+            # Preserve exact active preset IDs
+            try:
+                prn = bundle.current_printer_preset()
+                if prn and getattr(prn, "name", ""):
+                    cfg["printer_settings_id"] = str(prn.name)
+            except Exception:
+                pass
+            try:
+                proc = bundle.current_process_preset()
+                if proc and getattr(proc, "name", ""):
+                    cfg["print_settings_id"] = str(proc.name)
+            except Exception:
+                pass
+            if fil_names:
+                padded_fil = (fil_names + [fil_names[-1]] * max(0, n_col - len(fil_names)))[:n_col]
+                cfg["filament_settings_id"] = padded_fil
+            cfg["filament_colour"] = list(clean_pal)
+            if "filament_type" in cfg and isinstance(cfg["filament_type"], list):
+                ft = cfg["filament_type"]
+                if len(ft) < n_col:
+                    cfg["filament_type"] = ft + [ft[-1] if ft else "PLA"] * (n_col - len(ft))
+                elif len(ft) > n_col:
+                    cfg["filament_type"] = ft[:n_col]
+            else:
+                cfg["filament_type"] = ["PLA"] * n_col
+            return json.dumps(cfg, indent=2)
+        except Exception:
+            return None
+
+    @staticmethod
     def export_batch_3mf_bytes(
         groups: Sequence[Tuple[str, List[Dict[str, Any]], float, float]],
         palette_hex: Sequence[str],
@@ -3684,11 +3777,14 @@ class CustomizerV3Engine:
                 model_xml_bytes = model_xml_str.encode("utf-8")
         else:
             model_xml_bytes = model_xml_str.encode("utf-8")
+        proj_cfg = CustomizerV3Engine._build_live_project_settings(clean_pal)
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct)
             zf.writestr("_rels/.rels", rels)
             zf.writestr("3D/3dmodel.model", model_xml_bytes)
             zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
+            if proj_cfg:
+                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -3769,11 +3865,14 @@ class CustomizerV3Engine:
                 '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
                 '</Relationships>')
         buf = io.BytesIO()
+        proj_cfg = CustomizerV3Engine._build_live_project_settings(clean_pal)
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct)
             zf.writestr("_rels/.rels", rels)
             zf.writestr("3D/3dmodel.model", "\n".join(xml))
             zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
+            if proj_cfg:
+                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -4018,7 +4117,7 @@ class CustomizerV3Controller:
 # 7. Canva-Style Visual Drag-and-Drop 3D Studio UI (Isolated Dark-Mode CSS)
 # =============================================================================
 PANEL_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.5.0</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v4.1.0</title>
 <style>
 :root{--cs-bg:#0b1120;--cs-card:#111827;--cs-card2:#162033;--cs-border:#1f2937;--cs-fg:#f1f5f9;--cs-muted:#94a3b8;--cs-pri:#0ea5e9;--cs-pri2:#38bdf8;--cs-amb:#f59e0b;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
@@ -4114,7 +4213,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v4.0.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v4.1.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
             <optgroup label="Viral Parametric 3D Products (v4.0)">
         <option value="spinning_gear">Spinning Gear Name Keychain (V-Groove PIP)</option>
@@ -4160,29 +4259,29 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
       <button type="button" class="tbtn" id="btnView2D">2D Editor</button>
       <button type="button" class="tbtn active" id="btnView3D">3D Studio</button>
     </div>
-    <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
-    <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
-    <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap">Snap</button>
-    <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View">Front</button>
-    <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON">Projects</button>
-    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (26)">Gallery (26)</button>
-    <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator up to 60 items (Auto-Nest)">Batch (60)</button>
+    <button type="button" class="tbtn" id="btnUndo" title="Undo (Ctrl+Z)" data-i18n="undo">Undo</button>
+    <button type="button" class="tbtn" id="btnRedo" title="Redo (Ctrl+Y)" data-i18n="redo">Redo</button>
+    <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap" data-i18n="snap">Snap</button>
+    <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View" data-i18n="front">Front</button>
+    <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON" data-i18n="projects">Projects</button>
+    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (26)" data-i18n="gallery">Gallery (26)</button>
+    <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator up to 60 items (Auto-Nest)" data-i18n="batch">Batch (60)</button>
     <div style="flex:1;"></div>
-    <select id="themeSel" title="Theme" style="width:74px;"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
+    <select id="themeSel" title="Theme" style="width:74px;"><option value="auto" data-i18n="th_auto">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
     <select id="langSel" style="width:62px;">
       <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
       <option value="de">DE</option><option value="fr">FR</option><option value="zh">ZH</option><option value="ja">JA</option>
     </select>
   </div>
   <div class="recipes">
-    <span class="rec-lbl">1-Click Recipes:</span>
-    <button type="button" class="recbtn" data-recipe="spinning_gear">Spinning Gear Keychain</button>
-    <button type="button" class="recbtn" data-recipe="flexi_name">Flexi Name Keychain</button>
-    <button type="button" class="recbtn" data-recipe="dual_illusion">Dual Name Illusion</button>
-    <button type="button" class="recbtn" data-recipe="layered_flower">Flower Name Keychain</button>
-    <button type="button" class="recbtn" data-recipe="music_plaque">Music / Wi-Fi Plaque</button>
-    <button type="button" class="recbtn" data-recipe="cafe_qr">Cafe QR Stand</button>
-    <button type="button" class="recbtn" data-recipe="lightbox">LED Lightbox</button>
+    <span class="rec-lbl" data-i18n="recipes_lbl">1-Click Recipes:</span>
+    <button type="button" class="recbtn" data-recipe="spinning_gear" data-i18n="rec_gear">Spinning Gear Keychain</button>
+    <button type="button" class="recbtn" data-recipe="flexi_name" data-i18n="rec_flexi">Flexi Name Keychain</button>
+    <button type="button" class="recbtn" data-recipe="dual_illusion" data-i18n="rec_dual">Dual Name Illusion</button>
+    <button type="button" class="recbtn" data-recipe="layered_flower" data-i18n="rec_flower">Flower Name Keychain</button>
+    <button type="button" class="recbtn" data-recipe="music_plaque" data-i18n="rec_music">Music / Wi-Fi Plaque</button>
+    <button type="button" class="recbtn" data-recipe="cafe_qr" data-i18n="rec_cafe">Cafe QR Stand</button>
+    <button type="button" class="recbtn" data-recipe="lightbox" data-i18n="rec_light">LED Lightbox</button>
   </div>
 
   <div class="main">
@@ -4198,7 +4297,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
       <button type="button" class="addbtn" data-add="hole">⭕ <span data-i18n="el_hole">Hole</span></button>
       <button type="button" class="addbtn" data-add="nfc">📡 <span data-i18n="el_nfc">NFC / Mag</span></button>
       <div style="flex:1;"></div>
-      <button type="button" class="tbtn" id="btnBaseFocus" style="width:100%;justify-content:center;">⚙️ Base</button>
+      <button type="button" class="tbtn" id="btnBaseFocus" style="width:100%;justify-content:center;">⚙️ <span data-i18n="base_btn">Base</span></button>
       <input type="file" id="imgUpload" accept="image/*,.svg" style="display:none;">
       <input type="file" id="iconUpload" accept="image/*,.svg" style="display:none;">
       <input type="file" id="fontUpload" accept=".ttf,.otf" style="display:none;">
@@ -4211,18 +4310,18 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
         <span id="hudDim">68 × 32 × 3.0 mm</span>
       </div>
       <div class="bar3d show" id="bar3d">
-        <button type="button" class="tbtn active" id="btnToolMove3D" title="Click element to move/resize/rotate in 3D; drag empty space to orbit">Move 3D</button>
-        <button type="button" class="tbtn" id="btnToolOrbit3D" title="Orbit camera anywhere without moving elements">Orbit Only</button>
+        <button type="button" class="tbtn active" id="btnToolMove3D" title="Click element to move/resize/rotate in 3D; drag empty space to orbit" data-i18n="move_3d">Move 3D</button>
+        <button type="button" class="tbtn" id="btnToolOrbit3D" title="Orbit camera anywhere without moving elements" data-i18n="orbit_only">Orbit Only</button>
         <span style="width:1px;height:16px;background:rgba(148,163,184,0.35);margin:0 2px;"></span>
-        <button type="button" class="tbtn active" data-cam="orbit">3/4 View</button>
-        <button type="button" class="tbtn" data-cam="top">Top</button>
-        <button type="button" class="tbtn" data-cam="front">Front</button>
-        <button type="button" class="tbtn" data-cam="bottom">Bottom PEI</button>
-        <span style="font-size:10.5px;color:#94a3b8;margin-left:4px;">Explode Z:</span>
+        <button type="button" class="tbtn active" data-cam="orbit" data-i18n="cam_34">3/4 View</button>
+        <button type="button" class="tbtn" data-cam="top" data-i18n="cam_top">Top</button>
+        <button type="button" class="tbtn" data-cam="front" data-i18n="cam_front">Front</button>
+        <button type="button" class="tbtn" data-cam="bottom" data-i18n="cam_bottom">Bottom PEI</button>
+        <span style="font-size:10.5px;color:#94a3b8;margin-left:4px;" data-i18n="explode_z">Explode Z:</span>
         <input type="range" id="explodeZ" min="0" max="12" step="0.5" value="0" style="width:80px;">
-        <button type="button" class="tbtn" id="btnRef3D">Refresh 3D</button>
-        <button type="button" class="tbtn" id="btnSpinGears" style="display:none;">Spin Gears</button>
-        <button type="button" class="tbtn" id="btnFlip45" style="display:none;">Flip +/-45°</button>
+        <button type="button" class="tbtn" id="btnRef3D" data-i18n="refresh_3d">Refresh 3D</button>
+        <button type="button" class="tbtn" id="btnSpinGears" style="display:none;" data-i18n="spin_gears">Spin Gears</button>
+        <button type="button" class="tbtn" id="btnFlip45" style="display:none;" data-i18n="flip_45">Flip +/-45°</button>
       </div>
       <canvas id="stage" width="1" height="1" style="display:none;"></canvas>
       <div class="stage3d-box" style="position:relative;display:inline-block;max-width:100%;line-height:0;">
@@ -4251,16 +4350,16 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <div class="modal-bg" id="galleryModal">
   <div class="modal" style="max-width:740px;">
     <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong style="font-size:13.5px;color:#38bdf8;">Orca Customizer Studio v4.0 · Unified Template Gallery (26)</strong>
+      <strong style="font-size:13.5px;color:#38bdf8;"><span data-i18n="gal_title">Orca Customizer Studio v4.1 · Template Gallery (26)</span></strong>
       <button type="button" class="tbtn" id="btnCloseGal">✕</button>
     </div>
     <div style="display:flex;gap:5px;flex-wrap:wrap;" id="galCatBar">
-      <button type="button" class="tbtn active" data-gcat="all">All (26)</button>
-      <button type="button" class="tbtn" data-gcat="viral">Fidget &amp; Mechanical</button>
-      <button type="button" class="tbtn" data-gcat="keychain">Keychains &amp; Tags</button>
-      <button type="button" class="tbtn" data-gcat="signs">Signs &amp; QR</button>
-      <button type="button" class="tbtn" data-gcat="boxes">Lightboxes &amp; Boxes</button>
-      <button type="button" class="tbtn" data-gcat="stamps">Stamps &amp; Cutters</button>
+      <button type="button" class="tbtn active" data-gcat="all" data-i18n="gcat_all">All (26)</button>
+      <button type="button" class="tbtn" data-gcat="viral" data-i18n="gcat_viral">Fidget &amp; Mechanical</button>
+      <button type="button" class="tbtn" data-gcat="keychain" data-i18n="gcat_kc">Keychains &amp; Tags</button>
+      <button type="button" class="tbtn" data-gcat="signs" data-i18n="gcat_signs">Signs &amp; QR</button>
+      <button type="button" class="tbtn" data-gcat="boxes" data-i18n="gcat_boxes">Lightboxes &amp; Boxes</button>
+      <button type="button" class="tbtn" data-gcat="stamps" data-i18n="gcat_stamps">Stamps &amp; Cutters</button>
     </div>
     <div class="gal-grid" id="galGrid"></div>
   </div>
@@ -4273,7 +4372,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 
 <div class="modal-bg" id="batchModal">
   <div class="modal" style="max-width:680px;">
-    <div class="sec-h"><span>📦 Visual Batch Generator (Auto-Nest .3MF)</span><button type="button" class="tbtn" id="btnCloseBatch">✕</button></div>
+    <div class="sec-h"><span data-i18n="batch_title">Visual Batch Generator (Auto-Nest .3MF)</span><button type="button" class="tbtn" id="btnCloseBatch">✕</button></div>
     <div style="font-size:11px;color:#94a3b8;">Paste 1–30 lines (<code>Name</code> or <code>Name | QR_URL</code>), adjust bed &amp; spacing, preview the layout below, then click <b>Generate Batch .3MF</b>.</div>
     <div class="g2" style="grid-template-columns:1fr 1.25fr;gap:10px;align-items:stretch;">
       <div style="display:flex;flex-direction:column;gap:6px;">
@@ -4282,52 +4381,201 @@ BRUNO
 CARLA
 DIEGO</textarea>
         <div class="g3">
-          <div class="fld"><label>Spacing (mm)</label><input type="number" id="batchSpacing" min="2" max="30" step="1" value="8"></div>
-          <div class="fld"><label>Bed W (mm)</label><input type="number" id="batchBedW" min="120" max="450" step="10" value="250"></div>
-          <div class="fld"><label>Bed H (mm)</label><input type="number" id="batchBedH" min="120" max="450" step="10" value="210"></div>
+          <div class="fld"><label data-i18n="b_spacing">Spacing (mm)</label><input type="number" id="batchSpacing" min="2" max="30" step="1" value="8"></div>
+          <div class="fld"><label data-i18n="b_bedw">Bed W (mm)</label><input type="number" id="batchBedW" min="120" max="450" step="10" value="250"></div>
+          <div class="fld"><label data-i18n="b_bedh">Bed H (mm)</label><input type="number" id="batchBedH" min="120" max="450" step="10" value="210"></div>
         </div>
         <label class="chk"><input type="checkbox" id="batchRaised" checked> Raised 3D Letters on Top (Recommended)</label>
       </div>
       <div style="display:flex;flex-direction:column;gap:4px;">
         <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#38bdf8;font-weight:700;">
-          <span>Live Bed Nest Preview</span>
+          <span data-i18n="b_preview">Live Bed Nest Preview</span>
           <span id="batchMeta">4 items</span>
         </div>
         <canvas id="batchPrevCv" width="360" height="230" style="width:100%;height:210px;background:#080e1a;border:1px solid #334155;border-radius:8px;"></canvas>
       </div>
     </div>
     <div class="g2">
-      <button type="button" class="tbtn" id="btnBatchCancel" style="justify-content:center;">Cancel</button>
-      <button type="button" class="tbtn pri" id="btnBatchGo" style="justify-content:center;">⬇️ Generate Batch .3MF</button>
+      <button type="button" class="tbtn" id="btnBatchCancel" style="justify-content:center;" data-i18n="cancel">Cancel</button>
+      <button type="button" class="tbtn pri" id="btnBatchGo" style="justify-content:center;" data-i18n="batch_go">↓ Generate Batch .3MF</button>
     </div>
   </div>
 </div>
 
 <div class="modal-bg" id="projModal">
   <div class="modal">
-    <div class="sec-h"><span>💾 Portable Projects (.JSON &amp; Gallery)</span><button type="button" class="tbtn" id="btnCloseProj">✕</button></div>
+    <div class="sec-h"><span data-i18n="proj_title">Portable Projects (.JSON &amp; Gallery)</span><button type="button" class="tbtn" id="btnCloseProj">✕</button></div>
     <div class="g2">
       <input type="text" id="projNameInp" placeholder="Project name (e.g. Cafe Tag)">
-      <button type="button" class="tbtn pri" id="btnSaveNamed" style="justify-content:center;">Save Project</button>
+      <button type="button" class="tbtn pri" id="btnSaveNamed" style="justify-content:center;" data-i18n="save_proj">Save Project</button>
     </div>
     <div id="projListBox" style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;"></div>
     <div class="g2">
-      <button type="button" class="tbtn" id="btnExpJson" style="justify-content:center;">⬇️ Export .JSON</button>
-      <button type="button" class="tbtn" id="btnImpJson" style="justify-content:center;">⬆️ Import .JSON</button>
+      <button type="button" class="tbtn" id="btnExpJson" style="justify-content:center;" data-i18n="exp_json">↓ Export .JSON</button>
+      <button type="button" class="tbtn" id="btnImpJson" style="justify-content:center;" data-i18n="imp_json">↑ Import .JSON</button>
     </div>
   </div>
 </div>
 
 <script>
 const I18N = {
-  en:{add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_hole:"Hole",el_nfc:"NFC / Mag",lbl_layers:"Layers",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export .STL"},
-  pt:{add_el:"Adicionar",add_hw:"Encaixes",el_text:"Texto",el_img:"Imagem",el_qr:"QR Code",el_icon:"Ícone",el_shape:"Forma/Furo",el_loop:"Argola",el_hole:"Furo",el_nfc:"NFC / Ímã",lbl_layers:"Camadas",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
-  es:{add_el:"Añadir",add_hw:"Herrajes",el_text:"Texto",el_img:"Imagen",el_qr:"Código QR",el_icon:"Icono",el_shape:"Forma/Hueco",el_loop:"Anilla",el_nfc:"NFC / Imán",lbl_layers:"Capas",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
-  de:{add_el:"Elemente",add_hw:"Zubehör",el_text:"Text",el_img:"Bild",el_qr:"QR-Code",el_icon:"Symbol",el_shape:"Form/Loch",el_loop:"Öse",el_nfc:"NFC / Mag",lbl_layers:"Ebenen",btn_3mf:"⬇️ Multicolor .3MF",btn_stl:"⬇️ .STL"},
-  fr:{add_el:"Ajouter",add_hw:"Fixations",el_text:"Texte",el_img:"Image",el_qr:"Code QR",el_icon:"Icône",el_shape:"Forme/Trou",el_loop:"Anneau",el_nfc:"NFC / Aimant",lbl_layers:"Calques",btn_3mf:"⬇️ Exporter .3MF",btn_stl:"⬇️ Exporter .STL"},
-  zh:{add_el:"添加元素",add_hw:"结构件",el_text:"文字",el_img:"图片",el_qr:"二维码",el_icon:"图标",el_shape:"形状/孔",el_loop:"钥匙环",el_nfc:"NFC/磁铁",lbl_layers:"图层",btn_3mf:"⬇️ 导出多色 .3MF",btn_stl:"⬇️ 导出 .STL"},
-  ja:{add_el:"要素追加",add_hw:"パーツ",el_text:"テキスト",el_img:"画像",el_qr:"QRコード",el_icon:"アイコン",el_shape:"図形/穴",el_loop:"キー環",el_nfc:"NFC/磁石",lbl_layers:"レイヤー",btn_3mf:"⬇️ マルチカラー .3MF",btn_stl:"⬇️ .STL"}
+  en:{
+    add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_hole:"Hole",el_nfc:"NFC / Mag",
+    lbl_layers:"Layers",btn_3mf:"↓ Export Multicolor .3MF",btn_stl:"↓ Export .STL",base_btn:"Base",
+    undo:"Undo",redo:"Redo",snap:"Snap",front:"Front",projects:"Projects",gallery:"Gallery (26)",batch:"Batch (60)",
+    th_auto:"Auto",th_light:"Light",th_dark:"Dark",
+    recipes_lbl:"1-Click Recipes:",rec_gear:"Spinning Gear Keychain",rec_flexi:"Flexi Name Keychain",rec_dual:"Dual Name Illusion",rec_flower:"Flower Name Keychain",rec_music:"Music / Wi-Fi Plaque",rec_cafe:"Cafe QR Stand",rec_light:"LED Lightbox",
+    move_3d:"Move 3D",orbit_only:"Orbit Only",cam_34:"3/4 View",cam_top:"Top",cam_front:"Front",cam_bottom:"Bottom PEI",explode_z:"Explode Z:",refresh_3d:"Refresh 3D",spin_gears:"Spin Gears",flip_45:"Flip +/-45°",
+    hud_param:"Parametric 3D · Edit text & parameters on the right · Drag to orbit · Scroll to zoom",
+    hud_drag:"Click to select · Drag to move · Corner to resize · Top dot to rotate",
+    base_settings:"3D Base Settings",custom_name:"Custom Name / Text",first_name:"First Name (Angle +45°)",second_name:"Second Name (Angle -45°)",
+    song_title:"Song / Title",artist_sub:"Artist / Subtitle",plaque_mode:"Plaque Mode",wifi_ssid:"Wi-Fi Network (SSID)",wifi_pass:"Wi-Fi Password",wifi_sec:"Wi-Fi Security",qr_url:"QR Code URL / Song Link",
+    font_style:"Font Style",letter_col:"Letter Color",install_font:"+ Install .TTF / .OTF",saved_perm:"Saved permanently",
+    teeth_gear:"Teeth / Gear",module_mm:"Module (mm)",hub_clr:"Hub Clearance (mm)",gear_col:"Gear Color",
+    tile_w:"Tile W",tile_h:"Tile H",clearance:"Clearance",cell_size:"Cell Size (mm)",letter_h:"Letter Height",shape:"Shape",inner_col:"Inner Cushion Color",
+    timeline_pos:"Timeline Position",center_btn:"Center Button",qr_pad_col:"QR Pad Color",player_acc:"Player Accent",
+    swaps_lbl:"1-Nozzle Swaps (0.20mm):",base_shape:"Base Shape",sticker_out:"Sticker Outline",
+    width:"Width",height:"Height",thick:"Thick",corner_r:"Corner R",bevel_mm:"Bevel (mm)",base_col:"Base Color",rim_h:"Rim H (mm)",border_rim:"Border Rim",drip_rim:"Drip Rim",
+    gal_title:"Orca Customizer Studio v4.1 · Template Gallery (26)",gcat_all:"All (26)",gcat_viral:"Fidget & Mechanical",gcat_kc:"Keychains & Tags",gcat_signs:"Signs & QR",gcat_boxes:"Lightboxes & Boxes",gcat_stamps:"Stamps & Cutters",
+    batch_title:"Visual Batch Generator (Auto-Nest .3MF)",b_spacing:"Spacing (mm)",b_bedw:"Bed W (mm)",b_bedh:"Bed H (mm)",b_preview:"Live Bed Nest Preview",cancel:"Cancel",batch_go:"↓ Generate Batch .3MF",
+    proj_title:"Portable Projects (.JSON & Gallery)",save_proj:"Save Project",exp_json:"↓ Export .JSON",imp_json:"↑ Import .JSON",
+    wt_ok:"WATERTIGHT · 0 open",wt_err:"OPEN EDGES: ",prev_3d:"3D Preview",parts_w:"parts",open_w:"open edges",exp_done:"Export Complete!",ready_msg:"Ready · Drag any element freely on the canvas!"
+  },
+  pt:{
+    add_el:"Adicionar",add_hw:"Encaixes",el_text:"Texto",el_img:"Imagem",el_qr:"QR Code",el_icon:"Ícone",el_shape:"Forma/Furo",el_loop:"Argola",el_hole:"Furo",el_nfc:"NFC / Ímã",
+    lbl_layers:"Camadas",btn_3mf:"↓ Exportar .3MF Multicolor",btn_stl:"↓ Exportar .STL",base_btn:"Base",
+    undo:"Desfazer",redo:"Refazer",snap:"Alinhar",front:"Frente",projects:"Projetos",gallery:"Galeria (26)",batch:"Lote (60)",
+    th_auto:"Auto",th_light:"Claro",th_dark:"Escuro",
+    recipes_lbl:"Receitas 1-Clique:",rec_gear:"Chaveiro Engrenagem",rec_flexi:"Chaveiro Flexi Nome",rec_dual:"Ilusão Duplo Nome",rec_flower:"Chaveiro Flor Nome",rec_music:"Placa Música / Wi-Fi",rec_cafe:"Display QR Café",rec_light:"Luminária LED",
+    move_3d:"Mover 3D",orbit_only:"Só Orbitar",cam_34:"Vista 3/4",cam_top:"Topo",cam_front:"Frente",cam_bottom:"Base PEI",explode_z:"Explodir Z:",refresh_3d:"Atualizar 3D",spin_gears:"Girar Engrenagens",flip_45:"Girar ±45°",
+    hud_param:"3D Paramétrico · Edite o texto e parâmetros à direita · Arraste para orbitar · Scroll para zoom",
+    hud_drag:"Clique para selecionar · Arraste para mover · Canto para redimensionar · Topo para girar",
+    base_settings:"Configurações da Base 3D",custom_name:"Nome / Texto Personalizado",first_name:"Primeiro Nome (Ângulo +45°)",second_name:"Segundo Nome (Ângulo -45°)",
+    song_title:"Música / Título",artist_sub:"Artista / Subtítulo",plaque_mode:"Modo da Placa",wifi_ssid:"Rede Wi-Fi (SSID)",wifi_pass:"Senha Wi-Fi",wifi_sec:"Segurança Wi-Fi",qr_url:"URL do QR Code / Link da Música",
+    font_style:"Estilo da Fonte",letter_col:"Cor da Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Salvo permanentemente",
+    teeth_gear:"Dentes / Engrenagem",module_mm:"Módulo (mm)",hub_clr:"Folga do Eixo (mm)",gear_col:"Cor da Engrenagem",
+    tile_w:"Larg. Elo",tile_h:"Alt. Elo",clearance:"Folga",cell_size:"Célula (mm)",letter_h:"Altura Letra",shape:"Formato",inner_col:"Cor do Miolo",
+    timeline_pos:"Posição da Barra",center_btn:"Botão Central",qr_pad_col:"Cor Fundo QR",player_acc:"Cor de Destaque",
+    swaps_lbl:"Trocas 1 Bico (0.20mm):",base_shape:"Formato da Base",sticker_out:"Contorno Adesivo",
+    width:"Largura",height:"Altura",thick:"Espessura",corner_r:"Raio Canto",bevel_mm:"Chanfro (mm)",base_col:"Cor da Base",rim_h:"Alt. Borda (mm)",border_rim:"Borda Elevada",drip_rim:"Borda Anti-Gota",
+    gal_title:"Orca Customizer Studio v4.1 · Galeria de Modelos (26)",gcat_all:"Todos (26)",gcat_viral:"Fidget e Mecânicos",gcat_kc:"Chaveiros e Tags",gcat_signs:"Placas e QR",gcat_boxes:"Luminárias e Caixas",gcat_stamps:"Carimbos e Cortadores",
+    batch_title:"Gerador em Lote Visual (Auto-Nest .3MF)",b_spacing:"Espaçamento (mm)",b_bedw:"Mesa L (mm)",b_bedh:"Mesa P (mm)",b_preview:"Prévia na Mesa",cancel:"Cancelar",batch_go:"↓ Gerar Lote .3MF",
+    proj_title:"Projetos Portáteis (.JSON e Galeria)",save_proj:"Salvar Projeto",exp_json:"↓ Exportar .JSON",imp_json:"↑ Importar .JSON",
+    wt_ok:"ESTANQUE · 0 abertas",wt_err:"ARESTAS ABERTAS: ",prev_3d:"Prévia 3D",parts_w:"peças",open_w:"arestas abertas",exp_done:"Exportação concluída!",ready_msg:"Pronto · Arraste qualquer elemento livremente!"
+  },
+  es:{
+    add_el:"Añadir",add_hw:"Herrajes",el_text:"Texto",el_img:"Imagen",el_qr:"Código QR",el_icon:"Icono",el_shape:"Forma/Hueco",el_loop:"Anilla",el_hole:"Agujero",el_nfc:"NFC / Imán",
+    lbl_layers:"Capas",btn_3mf:"↓ Exportar .3MF Multicolor",btn_stl:"↓ Exportar .STL",base_btn:"Base",
+    undo:"Deshacer",redo:"Rehacer",snap:"Ajustar",front:"Frente",projects:"Proyectos",gallery:"Galería (26)",batch:"Lote (60)",
+    th_auto:"Auto",th_light:"Claro",th_dark:"Oscuro",
+    recipes_lbl:"Recetas 1-Clic:",rec_gear:"Llavero Engranajes",rec_flexi:"Llavero Flexi Nombre",rec_dual:"Ilusión Doble Nombre",rec_flower:"Llavero Flor Nombre",rec_music:"Placa Música / Wi-Fi",rec_cafe:"Soporte QR Café",rec_light:"Caja de Luz LED",
+    move_3d:"Mover 3D",orbit_only:"Solo Orbitar",cam_34:"Vista 3/4",cam_top:"Arriba",cam_front:"Frente",cam_bottom:"Base PEI",explode_z:"Explotar Z:",refresh_3d:"Actualizar 3D",spin_gears:"Girar Engranajes",flip_45:"Girar ±45°",
+    hud_param:"3D Paramétrico · Edita texto y parámetros a la derecha · Arrastra para orbitar · Rueda para zoom",
+    hud_drag:"Clic para seleccionar · Arrastra para mover · Esquina para escalar · Punto superior para rotar",
+    base_settings:"Ajustes de Base 3D",custom_name:"Nombre / Texto Personalizado",first_name:"Primer Nombre (Ángulo +45°)",second_name:"Segundo Nombre (Ángulo -45°)",
+    song_title:"Canción / Título",artist_sub:"Artista / Subtítulo",plaque_mode:"Modo de Placa",wifi_ssid:"Red Wi-Fi (SSID)",wifi_pass:"Contraseña Wi-Fi",wifi_sec:"Seguridad Wi-Fi",qr_url:"URL del QR / Enlace",
+    font_style:"Estilo de Fuente",letter_col:"Color de Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Guardado permanentemente",
+    teeth_gear:"Dientes / Engranaje",module_mm:"Módulo (mm)",hub_clr:"Holgura Eje (mm)",gear_col:"Color Engranaje",
+    tile_w:"Ancho",tile_h:"Alto",clearance:"Holgura",cell_size:"Celda (mm)",letter_h:"Altura Letra",shape:"Forma",inner_col:"Color Interior",
+    timeline_pos:"Posición Barra",center_btn:"Botón Central",qr_pad_col:"Color Fondo QR",player_acc:"Color Acento",
+    swaps_lbl:"Cambios 1 Boquilla (0.20mm):",base_shape:"Forma de Base",sticker_out:"Contorno Pegatina",
+    width:"Ancho",height:"Alto",thick:"Grosor",corner_r:"Radio Esq.",bevel_mm:"Bisel (mm)",base_col:"Color de Base",rim_h:"Alt. Borde (mm)",border_rim:"Borde Elevado",drip_rim:"Borde Antigoteo",
+    gal_title:"Orca Customizer Studio v4.1 · Galería de Plantillas (26)",gcat_all:"Todos (26)",gcat_viral:"Fidget y Mecánicos",gcat_kc:"Llaveros y Etiquetas",gcat_signs:"Placas y QR",gcat_boxes:"Cajas y Luz LED",gcat_stamps:"Sellos y Cortadores",
+    batch_title:"Generador por Lotes Visual (Auto-Nest .3MF)",b_spacing:"Espaciado (mm)",b_bedw:"Cama An (mm)",b_bedh:"Cama Pr (mm)",b_preview:"Vista Previa en Cama",cancel:"Cancelar",batch_go:"↓ Generar Lote .3MF",
+    proj_title:"Proyectos Portátiles (.JSON y Galería)",save_proj:"Guardar Proyecto",exp_json:"↓ Exportar .JSON",imp_json:"↑ Importar .JSON",
+    wt_ok:"ESTANCO · 0 abiertas",wt_err:"BORDES ABIERTOS: ",prev_3d:"Vista 3D",parts_w:"piezas",open_w:"bordes abiertos",exp_done:"¡Exportación completa!",ready_msg:"Listo · ¡Arrastra cualquier elemento libremente!"
+  },
+  de:{
+    add_el:"Elemente",add_hw:"Zubehör",el_text:"Text",el_img:"Bild",el_qr:"QR-Code",el_icon:"Symbol",el_shape:"Form/Loch",el_loop:"Öse",el_hole:"Loch",el_nfc:"NFC / Mag",
+    lbl_layers:"Ebenen",btn_3mf:"↓ Multicolor .3MF",btn_stl:"↓ .STL Export",base_btn:"Basis",
+    undo:"Zurück",redo:"Vor",snap:"Raster",front:"Vorne",projects:"Projekte",gallery:"Galerie (26)",batch:"Serie (60)",
+    th_auto:"Auto",th_light:"Hell",th_dark:"Dunkel",
+    recipes_lbl:"1-Klick-Vorlagen:",rec_gear:"Zahnrad-Anhänger",rec_flexi:"Flexi-Namensanhänger",rec_dual:"Doppelnamen-Illusion",rec_flower:"Blumen-Anhänger",rec_music:"Musik- / WLAN-Platte",rec_cafe:"Café QR-Ständer",rec_light:"LED-Leuchtkasten",
+    move_3d:"3D Bewegen",orbit_only:"Nur Drehen",cam_34:"3/4-Ansicht",cam_top:"Oben",cam_front:"Vorne",cam_bottom:"Unten PEI",explode_z:"Explodieren Z:",refresh_3d:"3D Aktualisieren",spin_gears:"Zahnräder drehen",flip_45:"±45° drehen",
+    hud_param:"Parametrisches 3D · Text & Parameter rechts bearbeiten · Ziehen zum Drehen · Scrollen zum Zoomen",
+    hud_drag:"Klicken zum Auswählen · Ziehen zum Bewegen · Ecke zum Skalieren · Oberer Punkt zum Drehen",
+    base_settings:"3D-Basiseinstellungen",custom_name:"Name / Text",first_name:"Erster Name (+45°)",second_name:"Zweiter Name (-45°)",
+    song_title:"Titel / Song",artist_sub:"Künstler / Untertitel",plaque_mode:"Plattenmodus",wifi_ssid:"WLAN-Name (SSID)",wifi_pass:"WLAN-Passwort",wifi_sec:"WLAN-Sicherheit",qr_url:"QR-Code-URL / Song-Link",
+    font_style:"Schriftart",letter_col:"Schriftfarbe",install_font:"+ .TTF / .OTF installieren",saved_perm:"Dauerhaft gespeichert",
+    teeth_gear:"Zähne / Rad",module_mm:"Modul (mm)",hub_clr:"Nabenspiel (mm)",gear_col:"Zahnradfarbe",
+    tile_w:"Glied B",tile_h:"Glied H",clearance:"Spiel",cell_size:"Zelle (mm)",letter_h:"Buchstabenhöhe",shape:"Form",inner_col:"Innenfarbe",
+    timeline_pos:"Fortschritt",center_btn:"Mitteltaste",qr_pad_col:"QR-Hintergrund",player_acc:"Akzentfarbe",
+    swaps_lbl:"1-Düsen-Wechsel (0.20mm):",base_shape:"Basisform",sticker_out:"Kontur-Umriss",
+    width:"Breite",height:"Höhe",thick:"Dicke",corner_r:"Ecken-R",bevel_mm:"Fase (mm)",base_col:"Basisfarbe",rim_h:"Randhöhe (mm)",border_rim:"Rahmenrand",drip_rim:"Tropfrand",
+    gal_title:"Orca Customizer Studio v4.1 · Vorlagengalerie (26)",gcat_all:"Alle (26)",gcat_viral:"Fidget & Mechanik",gcat_kc:"Anhänger & Tags",gcat_signs:"Schilder & QR",gcat_boxes:"Leuchtboxen & Boxen",gcat_stamps:"Stempel & Ausstecher",
+    batch_title:"Visueller Seriengenerator (Auto-Nest .3MF)",b_spacing:"Abstand (mm)",b_bedw:"Bett B (mm)",b_bedh:"Bett T (mm)",b_preview:"Live-Bettvorschau",cancel:"Abbrechen",batch_go:"↓ Serie .3MF erstellen",
+    proj_title:"Portable Projekte (.JSON & Galerie)",save_proj:"Projekt speichern",exp_json:"↓ .JSON exportieren",imp_json:"↑ .JSON importieren",
+    wt_ok:"WASSERDICHT · 0 offen",wt_err:"OFFENE KANTEN: ",prev_3d:"3D-Vorschau",parts_w:"Teile",open_w:"offene Kanten",exp_done:"Export abgeschlossen!",ready_msg:"Bereit · Elemente frei auf der Fläche ziehen!"
+  },
+  fr:{
+    add_el:"Ajouter",add_hw:"Fixations",el_text:"Texte",el_img:"Image",el_qr:"Code QR",el_icon:"Icône",el_shape:"Forme/Trou",el_loop:"Anneau",el_hole:"Trou",el_nfc:"NFC / Aimant",
+    lbl_layers:"Calques",btn_3mf:"↓ Exporter .3MF",btn_stl:"↓ Exporter .STL",base_btn:"Base",
+    undo:"Annuler",redo:"Rétablir",snap:"Aimant",front:"Face",projects:"Projets",gallery:"Galerie (26)",batch:"Lot (60)",
+    th_auto:"Auto",th_light:"Clair",th_dark:"Sombre",
+    recipes_lbl:"Modèles 1-Clic :",rec_gear:"Porte-clés Engrenage",rec_flexi:"Porte-clés Flexi",rec_dual:"Illusion Double Nom",rec_flower:"Porte-clés Fleur",rec_music:"Plaque Musique / Wi-Fi",rec_cafe:"Support QR Café",rec_light:"Boîte Lumineuse LED",
+    move_3d:"Déplacer 3D",orbit_only:"Orbite Seule",cam_34:"Vue 3/4",cam_top:"Dessus",cam_front:"Face",cam_bottom:"Dessous PEI",explode_z:"Éclater Z :",refresh_3d:"Actualiser 3D",spin_gears:"Tourner Engrenages",flip_45:"Basculer ±45°",
+    hud_param:"3D Paramétrique · Modifiez le texte et les paramètres à droite · Glissez pour orbiter · Molette pour zoomer",
+    hud_drag:"Cliquez pour sélectionner · Glissez pour déplacer · Coin pour redimensionner · Point haut pour pivoter",
+    base_settings:"Paramètres Base 3D",custom_name:"Nom / Texte Personnalisé",first_name:"Premier Nom (+45°)",second_name:"Second Nom (-45°)",
+    song_title:"Titre / Chanson",artist_sub:"Artiste / Sous-titre",plaque_mode:"Mode Plaque",wifi_ssid:"Réseau Wi-Fi (SSID)",wifi_pass:"Mot de passe Wi-Fi",wifi_sec:"Sécurité Wi-Fi",qr_url:"URL du QR / Lien",
+    font_style:"Police",letter_col:"Couleur Lettre",install_font:"+ Installer .TTF / .OTF",saved_perm:"Enregistré définitivement",
+    teeth_gear:"Dents / Roue",module_mm:"Module (mm)",hub_clr:"Jeu Moyeu (mm)",gear_col:"Couleur Engrenage",
+    tile_w:"Larg. Maillon",tile_h:"Haut. Maillon",clearance:"Jeu",cell_size:"Cellule (mm)",letter_h:"Hauteur Lettre",shape:"Forme",inner_col:"Couleur Intérieure",
+    timeline_pos:"Position Barre",center_btn:"Bouton Central",qr_pad_col:"Fond QR",player_acc:"Accent",
+    swaps_lbl:"Changements 1 Buse (0.20mm) :",base_shape:"Forme de Base",sticker_out:"Contour Sticker",
+    width:"Largeur",height:"Hauteur",thick:"Épaisseur",corner_r:"Rayon Coin",bevel_mm:"Chanfrein (mm)",base_col:"Couleur Base",rim_h:"Haut. Bord (mm)",border_rim:"Bordure",drip_rim:"Bord Anti-Goutte",
+    gal_title:"Orca Customizer Studio v4.1 · Galerie de Modèles (26)",gcat_all:"Tous (26)",gcat_viral:"Fidget & Mécanique",gcat_kc:"Porte-clés & Tags",gcat_signs:"Plaques & QR",gcat_boxes:"Boîtes & LED",gcat_stamps:"Tampons & Emporte-pièces",
+    batch_title:"Générateur par Lots (Auto-Nest .3MF)",b_spacing:"Espacement (mm)",b_bedw:"Plateau L (mm)",b_bedh:"Plateau P (mm)",b_preview:"Aperçu Plateau",cancel:"Annuler",batch_go:"↓ Générer Lot .3MF",
+    proj_title:"Projets Portables (.JSON & Galerie)",save_proj:"Enregistrer",exp_json:"↓ Exporter .JSON",imp_json:"↑ Importer .JSON",
+    wt_ok:"ÉTANCHE · 0 ouverts",wt_err:"ARÊTES OUVERTES : ",prev_3d:"Aperçu 3D",parts_w:"pièces",open_w:"arêtes ouvertes",exp_done:"Export terminé !",ready_msg:"Prêt · Glissez les éléments librement !"
+  },
+  zh:{
+    add_el:"添加元素",add_hw:"结构件",el_text:"文字",el_img:"图片",el_qr:"二维码",el_icon:"图标",el_shape:"形状/孔",el_loop:"钥匙环",el_hole:"孔",el_nfc:"NFC/磁铁",
+    lbl_layers:"图层",btn_3mf:"↓ 导出多色 .3MF",btn_stl:"↓ 导出 .STL",base_btn:"底座",
+    undo:"撤销",redo:"重做",snap:"吸附",front:"正面",projects:"项目",gallery:"模板库 (26)",batch:"批量 (60)",
+    th_auto:"自动",th_light:"浅色",th_dark:"深色",
+    recipes_lbl:"一键模板：",rec_gear:"旋转齿轮钥匙扣",rec_flexi:"柔性名字钥匙扣",rec_dual:"双名视觉错觉",rec_flower:"花朵名字钥匙扣",rec_music:"音乐/Wi-Fi铭牌",rec_cafe:"咖啡二维码立牌",rec_light:"LED灯箱",
+    move_3d:"3D移动",orbit_only:"仅旋转",cam_34:"3/4视角",cam_top:"顶视图",cam_front:"前视图",cam_bottom:"底面PEI",explode_z:"Z轴分解：",refresh_3d:"刷新3D",spin_gears:"旋转齿轮",flip_45:"翻转±45°",
+    hud_param:"参数化3D · 在右侧编辑文字与参数 · 拖动旋转 · 滚轮缩放",
+    hud_drag:"点击选择 · 拖动移动 · 拖拽边角缩放 · 顶部圆点旋转",
+    base_settings:"3D底座设置",custom_name:"自定义名称/文字",first_name:"第一个名字 (+45°)",second_name:"第二个名字 (-45°)",
+    song_title:"歌曲/标题",artist_sub:"歌手/副标题",plaque_mode:"铭牌模式",wifi_ssid:"Wi-Fi 名称 (SSID)",wifi_pass:"Wi-Fi 密码",wifi_sec:"加密方式",qr_url:"二维码链接/歌曲链接",
+    font_style:"字体样式",letter_col:"文字颜色",install_font:"+ 安装 .TTF / .OTF",saved_perm:"永久保存",
+    teeth_gear:"齿数/齿轮",module_mm:"模数 (mm)",hub_clr:"轴孔间隙 (mm)",gear_col:"齿轮颜色",
+    tile_w:"节宽",tile_h:"节高",clearance:"间隙",cell_size:"单元尺寸 (mm)",letter_h:"字高",shape:"形状",inner_col:"内层颜色",
+    timeline_pos:"进度条位置",center_btn:"中间按钮",qr_pad_col:"二维码底色",player_acc:"强调色",
+    swaps_lbl:"单喷头换料 (0.20mm)：",base_shape:"底座形状",sticker_out:"贴纸轮廓",
+    width:"宽度",height:"高度",thick:"厚度",corner_r:"圆角",bevel_mm:"倒角 (mm)",base_col:"底座颜色",rim_h:"边框高 (mm)",border_rim:"立体边框",drip_rim:"防滴边",
+    gal_title:"Orca Customizer Studio v4.1 · 模板库 (26)",gcat_all:"全部 (26)",gcat_viral:"解压与机械",gcat_kc:"钥匙扣与吊牌",gcat_signs:"铭牌与二维码",gcat_boxes:"灯箱与收纳盒",gcat_stamps:"印章与饼干模",
+    batch_title:"可视化批量生成 (自动排版 .3MF)",b_spacing:"间距 (mm)",b_bedw:"热床宽 (mm)",b_bedh:"热床深 (mm)",b_preview:"热床排版预览",cancel:"取消",batch_go:"↓ 生成批量 .3MF",
+    proj_title:"便携项目 (.JSON 与列表)",save_proj:"保存项目",exp_json:"↓ 导出 .JSON",imp_json:"↑ 导入 .JSON",
+    wt_ok:"水密模型 · 0 破面",wt_err:"开放边：",prev_3d:"3D预览",parts_w:"部件",open_w:"开放边",exp_done:"导出完成！",ready_msg:"就绪 · 可自由拖动任意元素！"
+  },
+  ja:{
+    add_el:"要素追加",add_hw:"パーツ",el_text:"テキスト",el_img:"画像",el_qr:"QRコード",el_icon:"アイコン",el_shape:"図形/穴",el_loop:"キー環",el_hole:"穴",el_nfc:"NFC/磁石",
+    lbl_layers:"レイヤー",btn_3mf:"↓ マルチカラー .3MF",btn_stl:"↓ .STL出力",base_btn:"ベース",
+    undo:"元に戻す",redo:"やり直す",snap:"スナップ",front:"正面",projects:"プロジェクト",gallery:"ギャラリー (26)",batch:"一括 (60)",
+    th_auto:"自動",th_light:"ライト",th_dark:"ダーク",
+    recipes_lbl:"ワンクリック:",rec_gear:"回転ギアキーホルダー",rec_flexi:"フレキシ名前タグ",rec_dual:"デュアル名前イリュージョン",rec_flower:"フラワー名前タグ",rec_music:"音楽/Wi-Fiプレート",rec_cafe:"カフェQRスタンド",rec_light:"LEDライトボックス",
+    move_3d:"3D移動",orbit_only:"回転のみ",cam_34:"3/4ビュー",cam_top:"上面",cam_front:"正面",cam_bottom:"底面PEI",explode_z:"Z分解:",refresh_3d:"3D更新",spin_gears:"ギア回転",flip_45:"±45°反転",
+    hud_param:"パラメトリック3D · 右側で文字と数値を編集 · ドラッグで回転 · スクロールで拡大",
+    hud_drag:"クリックで選択 · ドラッグで移動 · 角でサイズ変更 · 上部点で回転",
+    base_settings:"3Dベース設定",custom_name:"カスタム名/テキスト",first_name:"1つ目の名前 (+45°)",second_name:"2つ目の名前 (-45°)",
+    song_title:"曲名/タイトル",artist_sub:"アーティスト/サブタイトル",plaque_mode:"プレートモード",wifi_ssid:"Wi-Fi名 (SSID)",wifi_pass:"Wi-Fiパスワード",wifi_sec:"セキュリティ",qr_url:"QRコードURL",
+    font_style:"フォント",letter_col:"文字色",install_font:"+ .TTF/.OTF追加",saved_perm:"永続保存",
+    teeth_gear:"歯数/ギア",module_mm:"モジュール (mm)",hub_clr:"軸クリアランス (mm)",gear_col:"ギア色",
+    tile_w:"コマ幅",tile_h:"コマ高",clearance:"隙間",cell_size:"セル (mm)",letter_h:"文字高さ",shape:"形状",inner_col:"内側色",
+    timeline_pos:"再生位置",center_btn:"中央ボタン",qr_pad_col:"QR背景色",player_acc:"アクセント色",
+    swaps_lbl:"単ノズル色替え (0.20mm):",base_shape:"ベース形状",sticker_out:"ステッカー輪郭",
+    width:"幅",height:"高さ",thick:"厚み",corner_r:"角丸R",bevel_mm:"面取り (mm)",base_col:"ベース色",rim_h:"縁高さ (mm)",border_rim:"縁枠",drip_rim:"滴受け縁",
+    gal_title:"Orca Customizer Studio v4.1 · テンプレート (26)",gcat_all:"すべて (26)",gcat_viral:"フィジェット・機構",gcat_kc:"キーホルダー",gcat_signs:"サイン・QR",gcat_boxes:"ライトボックス・箱",gcat_stamps:"スタンプ・型抜き",
+    batch_title:"一括生成 (自動配置 .3MF)",b_spacing:"間隔 (mm)",b_bedw:"ベッド幅 (mm)",b_bedh:"ベッド奥行 (mm)",b_preview:"配置プレビュー",cancel:"キャンセル",batch_go:"↓ 一括 .3MF生成",
+    proj_title:"プロジェクト (.JSON)",save_proj:"保存",exp_json:"↓ .JSON出力",imp_json:"↑ .JSON読込",
+    wt_ok:"水密OK · 0開放",wt_err:"開放エッジ: ",prev_3d:"3Dプレビュー",parts_w:"パーツ",open_w:"開放エッジ",exp_done:"出力完了！",ready_msg:"準備完了 · 要素を自由にドラッグできます"
+  }
 };
+let _curLang = "en";
+function tr(k){ const d = I18N[_curLang] || I18N.en; return d[k] !== undefined ? d[k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
 const ICON_GLYPHS = {
   heart:"♥",star:"★",crown:"👑",paw:"🐾",coffee:"☕",wifi:"📶",camera:"📷",bolt:"⚡",
   music:"♪",home:"🏠",phone:"📞",mail:"✉",flame:"🔥",skull:"💀",smile:"☺",check:"✔"
@@ -4863,6 +5111,7 @@ function renderLayersList(){
 }
 
 function renderInspector(){
+  if (!scene || !scene.base) return;
   const box = document.getElementById("inspBody");
   const l = getSel();
   if (!l) {
@@ -5018,12 +5267,12 @@ function renderInspector(){
 
     const rimHtml = (!isTwoPart && !isKcStyle && !isBookmark && !isKeychainTpl && bld === "plaque") ? `
       <div class="g2" style="align-items:end;">
-        <label class="chk"><input type="checkbox" id="b_rim" ${b.border_rim ? "checked" : ""}> ${isCoaster ? "Drip Rim" : "Border Rim"}</label>
-        <div class="fld"><label>Rim H (mm)</label><input type="number" id="b_rimh" min="0.4" max="4" step="0.2" value="${b.rim_h || 1.0}"></div>
+        <label class="chk"><input type="checkbox" id="b_rim" ${b.border_rim ? "checked" : ""}> ${isCoaster ? tr("drip_rim") : tr("border_rim")}</label>
+        <div class="fld"><label>${tr("rim_h")}</label><input type="number" id="b_rimh" min="0.4" max="4" step="0.2" value="${b.rim_h || 1.0}"></div>
       </div>` : "";
 
     box.innerHTML = `
-      <div class="sec-h"><span>⚙️ 3D Base Settings</span></div>
+      <div class="sec-h"><span>⚙️ ${tr("base_settings")}</span></div>
       <div style="font-size:10.5px;font-weight:700;color:#38bdf8;background:#0ea5e918;border:1px solid #0ea5e944;border-radius:6px;padding:5px 8px;">${modeBadges[bld] || "🎨 Custom 3D"}</div>
       ${kcStyleHtml}
       ${(bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion" || bld === "layered_shape" || bld === "music_plaque") ? (() => {
@@ -5031,80 +5280,80 @@ function renderInspector(){
         const ql = (scene.layers || []).find(x => !x.hidden && x.type === "qr") || null;
         const tl2 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1] || null;
         return `
-        ${tl ? `<div class="fld"><label>${bld === "dual_illusion" ? "First Name (Angle +45°)" : (bld === "music_plaque" ? "Song / Title" : "Custom Name / Text")}</label><input type="text" id="v4MainName" value="${(tl.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
-        ${bld === "music_plaque" && tl2 ? `<div class="fld"><label>Artist / Subtitle</label><input type="text" id="v4SubName" value="${(tl2.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
-        ${bld === "music_plaque" ? `<div class="fld"><label>Plaque Mode</label><select id="bPlaqueMode"><option value="music" ${(b.plaque_mode||"music")==="music"?"selected":""}>Music Player Plaque</option><option value="wifi" ${b.plaque_mode==="wifi"?"selected":""}>Wi-Fi Network Sign (No Player)</option></select></div>` : ""}
+        ${tl ? `<div class="fld"><label>${bld === "dual_illusion" ? tr("first_name") : (bld === "music_plaque" ? tr("song_title") : tr("custom_name"))}</label><input type="text" id="v4MainName" value="${(tl.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
+        ${bld === "music_plaque" && tl2 ? `<div class="fld"><label>${tr("artist_sub")}</label><input type="text" id="v4SubName" value="${(tl2.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
+        ${bld === "music_plaque" ? `<div class="fld"><label>${tr("plaque_mode")}</label><select id="bPlaqueMode"><option value="music" ${(b.plaque_mode||"music")==="music"?"selected":""}>Music Player Plaque</option><option value="wifi" ${b.plaque_mode==="wifi"?"selected":""}>Wi-Fi Network Sign (No Player)</option></select></div>` : ""}
         ${bld === "music_plaque" && (b.plaque_mode || "music") === "wifi" ? `
           <div class="g2">
-            <div class="fld"><label>Wi-Fi Network (SSID)</label><input type="text" id="bWifiSsid" value="${(b.wifi_ssid||"MyGuestWiFi").replace(/"/g,"&quot;")}"></div>
-            <div class="fld"><label>Wi-Fi Password</label><input type="text" id="bWifiPass" value="${(b.wifi_pass||"Welcome2026").replace(/"/g,"&quot;")}"></div>
+            <div class="fld"><label>${tr("wifi_ssid")}</label><input type="text" id="bWifiSsid" value="${(b.wifi_ssid||"MyGuestWiFi").replace(/"/g,"&quot;")}"></div>
+            <div class="fld"><label>${tr("wifi_pass")}</label><input type="text" id="bWifiPass" value="${(b.wifi_pass||"Welcome2026").replace(/"/g,"&quot;")}"></div>
           </div>
-          <div class="fld"><label>Wi-Fi Security</label><select id="bWifiSec"><option value="WPA" ${(b.wifi_sec||"WPA")==="WPA"?"selected":""}>WPA / WPA2 / WPA3</option><option value="WEP" ${b.wifi_sec==="WEP"?"selected":""}>WEP</option><option value="nopass" ${b.wifi_sec==="nopass"?"selected":""}>Open (No Password)</option></select></div>
-        ` : (bld === "music_plaque" && ql ? `<div class="fld"><label>QR Code URL / Song Link</label><input type="text" id="v4QrTxt" value="${(ql.qr_text||'').replace(/"/g,'&quot;')}"></div>` : "")}
+          <div class="fld"><label>${tr("wifi_sec")}</label><select id="bWifiSec"><option value="WPA" ${(b.wifi_sec||"WPA")==="WPA"?"selected":""}>WPA / WPA2 / WPA3</option><option value="WEP" ${b.wifi_sec==="WEP"?"selected":""}>WEP</option><option value="nopass" ${b.wifi_sec==="nopass"?"selected":""}>Open (No Password)</option></select></div>
+        ` : (bld === "music_plaque" && ql ? `<div class="fld"><label>${tr("qr_url")}</label><input type="text" id="v4QrTxt" value="${(ql.qr_text||'').replace(/"/g,'&quot;')}"></div>` : "")}
         ${tl ? `<div class="g2">
-          <div class="fld"><label>Font Style</label><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
-          <div class="fld"><label>Letter Color</label><input type="color" id="v4LetCol" value="${tl.color||'#FFFFFF'}"></div>
+          <div class="fld"><label>${tr("font_style")}</label><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
+          <div class="fld"><label>${tr("letter_col")}</label><input type="color" id="v4LetCol" value="${tl.color||'#FFFFFF'}"></div>
         </div>
         <div class="g2" style="align-items:center;">
-          <button type="button" class="tbtn" id="btnV4UpFont" style="justify-content:center;">+ Install .TTF / .OTF</button>
-          ${tl.font_id && customFonts[tl.font_id] ? `<button type="button" class="tbtn danger" id="btnV4DelFont" style="justify-content:center;">Remove Font</button>` : `<span style="font-size:10px;color:#64748b;">${Object.keys(customFonts).length ? Object.keys(customFonts).length + " custom font(s) saved" : "Saved permanently"}</span>`}
+          <button type="button" class="tbtn" id="btnV4UpFont" style="justify-content:center;">${tr("install_font")}</button>
+          ${tl.font_id && customFonts[tl.font_id] ? `<button type="button" class="tbtn danger" id="btnV4DelFont" style="justify-content:center;">Remove Font</button>` : `<span style="font-size:10px;color:#64748b;">${Object.keys(customFonts).length ? Object.keys(customFonts).length + " custom font(s) saved" : tr("saved_perm")}</span>`}
         </div>` : ""}`;
       })() : ""}
       ${bld === "spinning_gear" ? `
         <div class="g2">
-          <div class="fld"><label>Teeth / Gear</label><input type="number" id="bGearTeeth" min="10" max="16" step="1" value="${b.gear_teeth||12}"></div>
-          <div class="fld"><label>Module (mm)</label><input type="number" id="bGearMod" min="1.3" max="2.3" step="0.05" value="${b.gear_mod||1.65}"></div>
+          <div class="fld"><label>${tr("teeth_gear")}</label><input type="number" id="bGearTeeth" min="10" max="16" step="1" value="${b.gear_teeth||12}"></div>
+          <div class="fld"><label>${tr("module_mm")}</label><input type="number" id="bGearMod" min="1.3" max="2.3" step="0.05" value="${b.gear_mod||1.65}"></div>
         </div>
         <div class="g2">
-          <div class="fld"><label>Hub Clearance (mm)</label><input type="number" id="bHubClr" min="0.20" max="0.45" step="0.02" value="${b.hub_clearance||0.30}"></div>
-          <div class="fld"><label>Gear Color</label><input type="color" id="bGearCol" value="${b.gear_color||'#F59E0B'}"></div>
+          <div class="fld"><label>${tr("hub_clr")}</label><input type="number" id="bHubClr" min="0.20" max="0.45" step="0.02" value="${b.hub_clearance||0.30}"></div>
+          <div class="fld"><label>${tr("gear_col")}</label><input type="color" id="bGearCol" value="${b.gear_color||'#F59E0B'}"></div>
         </div>
       ` : ""}
       ${bld === "flexi_name" ? `
         <div class="g3">
-          <div class="fld"><label>Tile W</label><input type="number" id="bTileW" min="13" max="24" step="1" value="${b.tile_w||16}"></div>
-          <div class="fld"><label>Tile H</label><input type="number" id="bTileH" min="14" max="26" step="1" value="${b.tile_h||18}"></div>
-          <div class="fld"><label>Clearance</label><input type="number" id="bHubClr" min="0.25" max="0.50" step="0.02" value="${b.hub_clearance||0.35}"></div>
+          <div class="fld"><label>${tr("tile_w")}</label><input type="number" id="bTileW" min="13" max="24" step="1" value="${b.tile_w||16}"></div>
+          <div class="fld"><label>${tr("tile_h")}</label><input type="number" id="bTileH" min="14" max="26" step="1" value="${b.tile_h||18}"></div>
+          <div class="fld"><label>${tr("clearance")}</label><input type="number" id="bHubClr" min="0.25" max="0.50" step="0.02" value="${b.hub_clearance||0.35}"></div>
         </div>
       ` : ""}
       ${bld === "dual_illusion" ? `
-        <div class="fld"><label>Second Name (Angle -45°)</label><input type="text" id="bTextB" value="${(b.text_b||'LIFE').replace(/"/g,'&quot;')}"></div>
+        <div class="fld"><label>${tr("second_name")}</label><input type="text" id="bTextB" value="${(b.text_b||'LIFE').replace(/"/g,'&quot;')}"></div>
         <div class="g2">
-          <div class="fld"><label>Cell Size (mm)</label><input type="number" id="bCellMm" min="14" max="28" step="1" value="${b.cell_mm||18}"></div>
-          <div class="fld"><label>Letter Height</label><input type="number" id="bLetH3d" min="14" max="36" step="1" value="${b.letter_h_3d||22}"></div>
+          <div class="fld"><label>${tr("cell_size")}</label><input type="number" id="bCellMm" min="14" max="28" step="1" value="${b.cell_mm||18}"></div>
+          <div class="fld"><label>${tr("letter_h")}</label><input type="number" id="bLetH3d" min="14" max="36" step="1" value="${b.letter_h_3d||22}"></div>
         </div>
       ` : ""}
       ${bld === "layered_shape" ? `
         <div class="g2">
-          <div class="fld"><label>Shape</label><select id="bLayShape"><option value="flower" ${b.shape==="flower"?"selected":""}>Flower</option><option value="heart" ${b.shape==="heart"?"selected":""}>Heart</option><option value="cloud" ${b.shape==="cloud"?"selected":""}>Cloud</option><option value="paw" ${b.shape==="paw"?"selected":""}>Paw Print</option><option value="jersey" ${b.shape==="jersey"?"selected":""}>Sports Jersey</option><option value="star" ${b.shape==="star"?"selected":""}>Star</option></select></div>
-          <div class="fld"><label>Inner Cushion Color</label><input type="color" id="bMidCol" value="${b.mid_color||'#FDF2F8'}"></div>
+          <div class="fld"><label>${tr("shape")}</label><select id="bLayShape"><option value="flower" ${b.shape==="flower"?"selected":""}>Flower</option><option value="heart" ${b.shape==="heart"?"selected":""}>Heart</option><option value="cloud" ${b.shape==="cloud"?"selected":""}>Cloud</option><option value="paw" ${b.shape==="paw"?"selected":""}>Paw Print</option><option value="jersey" ${b.shape==="jersey"?"selected":""}>Sports Jersey</option><option value="star" ${b.shape==="star"?"selected":""}>Star</option></select></div>
+          <div class="fld"><label>${tr("inner_col")}</label><input type="color" id="bMidCol" value="${b.mid_color||'#FDF2F8'}"></div>
         </div>
       ` : ""}
       ${bld === "music_plaque" ? `
         ${(b.plaque_mode || "music") !== "wifi" ? `
-          <div class="fld"><label>Timeline Position: <span id="lblProgVal">${Math.round(b.player_progress != null ? b.player_progress : 38)}%</span></label><input type="range" id="bPlayerProg" min="0" max="100" step="1" value="${Math.round(b.player_progress != null ? b.player_progress : 38)}"></div>
+          <div class="fld"><label>${tr("timeline_pos")}: <span id="lblProgVal">${Math.round(b.player_progress != null ? b.player_progress : 38)}%</span></label><input type="range" id="bPlayerProg" min="0" max="100" step="1" value="${Math.round(b.player_progress != null ? b.player_progress : 38)}"></div>
           <div class="g2">
-            <div class="fld"><label>Center Button</label><select id="bPlayerBtn"><option value="play" ${(b.player_btn||"play")==="play"?"selected":""}>Play</option><option value="pause" ${b.player_btn==="pause"?"selected":""}>Pause</option><option value="none" ${b.player_btn==="none"?"selected":""}>None (Bar Only)</option></select></div>
+            <div class="fld"><label>${tr("center_btn")}</label><select id="bPlayerBtn"><option value="play" ${(b.player_btn||"play")==="play"?"selected":""}>Play</option><option value="pause" ${b.player_btn==="pause"?"selected":""}>Pause</option><option value="none" ${b.player_btn==="none"?"selected":""}>None (Bar Only)</option></select></div>
             <div class="fld" style="justify-content:flex-end;padding-top:14px;"><label class="chk"><input type="checkbox" id="bPlayerSkip" ${b.player_skip !== false ? "checked" : ""}> Prev / Next</label></div>
           </div>
         ` : ""}
         <div class="g2">
-          <div class="fld"><label>QR Pad Color</label><input type="color" id="bPadCol" value="${b.pad_color||'#FFFFFF'}"></div>
-          ${(b.plaque_mode || "music") !== "wifi" ? `<div class="fld"><label>Player Accent</label><input type="color" id="bAccCol" value="${b.accent_color||'#22C55E'}"></div>` : `<div></div>`}
+          <div class="fld"><label>${tr("qr_pad_col")}</label><input type="color" id="bPadCol" value="${b.pad_color||'#FFFFFF'}"></div>
+          ${(b.plaque_mode || "music") !== "wifi" ? `<div class="fld"><label>${tr("player_acc")}</label><input type="color" id="bAccCol" value="${b.accent_color||'#22C55E'}"></div>` : `<div></div>`}
         </div>
       ` : ""}
       <div id="swapGuideBox" class="swap-strip" style="display:none;"></div>
-      ${bld !== "paracord_beads" ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>Base Shape</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">Sticker Outline</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
+      ${bld !== "paracord_beads" ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>${tr("base_shape")}</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">${tr("sticker_out")}</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
       <div class="g3">
-        <div class="fld"><label>Width</label><input type="number" id="b_w" min="20" max="240" value="${b.w}"></div>
-        <div class="fld"><label>Height</label><input type="number" id="b_h" min="20" max="240" value="${b.h}"></div>
-        <div class="fld"><label>Thick</label><input type="number" id="b_t" min="1.2" max="20" step="0.2" value="${b.t}"></div>
+        <div class="fld"><label>${tr("width")}</label><input type="number" id="b_w" min="20" max="240" value="${b.w}"></div>
+        <div class="fld"><label>${tr("height")}</label><input type="number" id="b_h" min="20" max="240" value="${b.h}"></div>
+        <div class="fld"><label>${tr("thick")}</label><input type="number" id="b_t" min="1.2" max="20" step="0.2" value="${b.t}"></div>
       </div>
       ${extraNumHtml}
       <div class="g3">
-        <div class="fld"><label>Corner R</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
-        <div class="fld"><label>Bevel (mm)</label><input type="number" id="b_bevel" min="0" max="1.5" step="0.1" value="${b.bevel_mm || 0}"></div>
-        ${isMono ? `<div class="fld"><label>Geometry</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">1-Color</div></div>` : `<div class="fld"><label>Base Color</label><input type="color" id="b_col" value="${b.color}"></div>`}
+        <div class="fld"><label>${tr("corner_r")}</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
+        <div class="fld"><label>${tr("bevel_mm")}</label><input type="number" id="b_bevel" min="0" max="1.5" step="0.1" value="${b.bevel_mm || 0}"></div>
+        ${isMono ? `<div class="fld"><label>Geometry</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">1-Color</div></div>` : `<div class="fld"><label>${tr("base_col")}</label><input type="color" id="b_col" value="${b.color}"></div>`}
       </div>
       ${printModeHtml}
       ${accHtml}
@@ -5337,7 +5586,7 @@ function renderInspector(){
       <button type="button" class="tbtn" id="btnUpCustIc" style="width:100%;justify-content:center;">📤 Upload Custom PNG/SVG</button>`;
   } else if (l.type === "shape") {
     extra = `
-      <div class="fld"><label>Shape</label>
+      <div class="fld"><label>${tr("shape")}</label>
         <select id="e_sh"><option value="rounded_rect">Rounded Rect</option><option value="circle">Circle / Hole</option><option value="star">Star</option><option value="heart">Heart</option><option value="hexagon">Hexagon</option><option value="frame">Border Frame</option><option value="player_bar">Music Player Bar</option></select>
       </div>
       <label class="chk"><input type="checkbox" id="e_thru" ${l.through !== false ? "checked" : ""}> Through-Hole (when Cut)</label>`;
@@ -5573,7 +5822,7 @@ function updateSidebarCapabilities(){
   const hi = document.getElementById("hudInfo");
   if (hi) {
     hi.textContent = isParamOnly
-      ? "Parametric 3D · Edit text & parameters on the right · Drag to orbit · Scroll to zoom"
+      ? tr("hud_param")
       : (tool3dMode === "move"
         ? "Click element to move/resize/rotate in 3D · Drag empty space to orbit · Scroll to zoom"
         : "Orbit mode: Drag anywhere to rotate 3D · Scroll to zoom · Explode Z to inspect layers");
@@ -5608,23 +5857,37 @@ function rasterizeTextLayer(l){
 
 function rasterizeCharMasksForText(txt, l){
   const out = {};
-  const chars = Array.from(String(txt || "ORCA").trim().slice(0, 10)).filter(c => !/\s/.test(c));
+  const chars = Array.from(String(txt || "ORCA").trim().replace(/\s+/g, "").slice(0, 20));
   const fFam = (l.font_id && customFonts[l.font_id]) ? `"${customFonts[l.font_id].cssFamily}",sans-serif` : (FONT_MAP[l.font || "sans"] || FONT_MAP.sans);
   const wt = (l.font === "impact" || l.bold === false) ? "normal" : "bold";
   const st = l.italic ? "italic " : "";
   chars.forEach(ch => {
     if (out[ch]) return;
-    const sz = 48;
+    const sz = 64;
     const c = document.createElement("canvas"); c.width = sz; c.height = sz;
     const ctx = c.getContext("2d");
-    ctx.font = st + wt + " 34px " + fFam;
-    const tw = Math.max(1, ctx.measureText(ch).width);
-    if (tw > sz * 0.84) ctx.font = st + wt + " " + Math.max(16, Math.round(34 * (sz * 0.84 / tw))) + "px " + fFam;
-    ctx.fillStyle = "#FFFFFF"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(ch, sz * 0.5, sz * 0.54);
+    let fpx = 42;
+    ctx.font = st + wt + " " + fpx + "px " + fFam;
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+    let m = ctx.measureText(ch);
+    let tw = Math.max(1, m.width);
+    let asc = m.actualBoundingBoxAscent || fpx * 0.78;
+    let desc = m.actualBoundingBoxDescent || fpx * 0.18;
+    let th = Math.max(1, asc + desc);
+    const scale = Math.min(1, (sz * 0.80) / tw, (sz * 0.80) / th);
+    if (scale < 1) {
+      fpx = Math.max(16, Math.floor(fpx * scale));
+      ctx.font = st + wt + " " + fpx + "px " + fFam;
+      m = ctx.measureText(ch);
+      asc = m.actualBoundingBoxAscent || fpx * 0.78;
+      desc = m.actualBoundingBoxDescent || fpx * 0.18;
+    }
+    const baseY = (sz + asc - desc) * 0.5;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText(ch, sz * 0.5, baseY);
     const data = ctx.getImageData(0, 0, sz, sz).data;
     const alpha = new Uint8Array(sz * sz);
-    for (let i = 0; i < sz * sz; i++) alpha[i] = data[i * 4 + 3] >= 120 ? 255 : 0;
+    for (let i = 0; i < sz * sz; i++) alpha[i] = data[i * 4 + 3] >= 110 ? 255 : 0;
     let bin = ""; for (let i = 0; i < alpha.length; i += 0x8000) bin += String.fromCharCode.apply(null, alpha.subarray(i, i + 0x8000));
     out[ch] = {b64: btoa(bin), w: sz, h: sz};
   });
@@ -6793,7 +7056,7 @@ document.getElementById("btnBatchGo").onclick = () => {
       const tmp = Object.assign({}, txtLyr, {text: it.name});
       const r = rasterizeTextLayer(tmp);
       out.mask_b64 = r.mask_b64; out.mask_w = r.mask_w; out.mask_h = r.mask_h;
-      if (scene.base && scene.base.builder === "paracord_beads") out.char_masks = rasterizeCharMasksForText(it.name, tmp);
+      if (scene.base && (scene.base.builder === "paracord_beads" || scene.base.builder === "spinning_gear" || scene.base.builder === "flexi_name")) out.char_masks = rasterizeCharMasksForText(it.name, tmp);
     }
     return out;
   });
@@ -6867,8 +7130,30 @@ document.getElementById("btn3mf").onclick = () => doExport("3mf");
 document.getElementById("btnStl").onclick = () => doExport("stl");
 
 function applyLang(lc){
-  const d = I18N[lc] || I18N.en;
-  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (d[k]) el.textContent = d[k]; });
+  _curLang = I18N[lc] ? lc : "en";
+  document.documentElement.lang = _curLang;
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    el.textContent = tr(k);
+  });
+  const wt = document.getElementById("wtBadge");
+  if (wt && !wt.textContent.match(/[1-9]/)) wt.textContent = tr("wt_ok");
+  const hi = document.getElementById("hudInfo");
+  if (hi) {
+    const bld = (scene && scene.base && scene.base.builder) || "plaque";
+    const isParam = ["spinning_gear","flexi_name","dual_illusion","layered_shape","music_plaque"].includes(bld);
+    hi.textContent = isParam ? tr("hud_param") : tr("hud_drag");
+  }
+  if (scene && scene.base && typeof renderInspector === "function") renderInspector();
+  if (typeof preview3dData === "object" && preview3dData && preview3dData.ok) {
+    const d = preview3dData;
+    const sgb = document.getElementById("swapGuideBox");
+    if (sgb && d.layer_swaps && d.layer_swaps.length) {
+      sgb.style.display = "flex";
+      sgb.innerHTML = "<strong>" + tr("swaps_lbl") + "</strong> " + d.layer_swaps.map(s => `<span style="display:inline-flex;align-items:center;gap:3px;white-space:nowrap;"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${s.hex};border:1px solid #64748b;"></i>L${s.layer} (${s.z_mm}mm)</span>`).join(" · ");
+    }
+    showStatus("✅ " + tr("prev_3d") + " (" + d.parts.length + " " + tr("parts_w") + " · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " " + tr("open_w") + " · " + d.elapsed_ms + " ms)", "ok");
+  }
 }
 const ls = document.getElementById("langSel");
 ls.value = "__INIT_LANG__"; applyLang(ls.value);
@@ -6899,10 +7184,10 @@ function onHostMessage(raw){
     setTimeout(() => URL.revokeObjectURL(url), 4000);
     const msg = d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)";
     showStatus("✅ " + msg, "ok");
-    showToast("<b>Export Complete!</b><br>" + msg);
+    showToast("<b>" + tr("exp_done") + "</b><br>" + msg);
   } else if (d.type === "preview_3d_ready" && d.ok) {
     const wt = document.getElementById("wtBadge");
-    if (wt) wt.textContent = (d.open_edges === 0 ? "WATERTIGHT · 0 open" : ("OPEN EDGES: " + d.open_edges));
+    if (wt) wt.textContent = (d.open_edges === 0 ? tr("wt_ok") : (tr("wt_err") + d.open_edges));
     if (d.bounds && d.bounds.min && d.bounds.max) {
       const hd = document.getElementById("hudDim");
       if (hd) {
@@ -6918,11 +7203,11 @@ function onHostMessage(raw){
     const sgb = document.getElementById("swapGuideBox");
     if (sgb && d.layer_swaps && d.layer_swaps.length) {
       sgb.style.display = "flex";
-      sgb.innerHTML = "<strong>1-Nozzle Swaps (0.20mm):</strong> " + d.layer_swaps.map(s => `<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:8px;height:8px;border-radius:50%;background:${s.hex};border:1px solid #94a3b8;display:inline-block;"></span>L${s.layer} (${s.z_mm}mm)</span>`).join(" · ");
+      sgb.innerHTML = "<strong>" + tr("swaps_lbl") + "</strong> " + d.layer_swaps.map(s => `<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:8px;height:8px;border-radius:50%;background:${s.hex};border:1px solid #94a3b8;display:inline-block;"></span>L${s.layer} (${s.z_mm}mm)</span>`).join(" · ");
     }
     preview3dData = d;
     draw3DStage();
-    showStatus("✅ 3D Preview (" + d.parts.length + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)", "ok");
+    showStatus("✅ " + tr("prev_3d") + " (" + d.parts.length + " " + tr("parts_w") + " · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " " + tr("open_w") + " · " + d.elapsed_ms + " ms)", "ok");
   } else if (d.type === "font_ready" && d.ok) {
     showStatus("✅ Font synced for 3D extrusion: " + d.font_name, "ok"); request3DPreview();
   } else if (d.type === "error") {
@@ -6939,6 +7224,7 @@ if (_tplBoot) _tplBoot.value = "spinning_gear";
 syncAllQRs();
 refreshAll();
 setViewMode("3d");
+applyLang(ls.value);
 loadSavedFonts();
 </script></body></html>
 """
@@ -7105,7 +7391,7 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v3.5.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v4.1.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
