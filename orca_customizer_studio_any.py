@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "edt", "shapely", "contourpy", "segno", "fonttools", "rectpack", "orjson", "lxml"]
+# dependencies = ["numpy", "manifold3d<4", "edt", "shapely", "contourpy", "segno", "fonttools>=4.69.1", "lxml>=6.2.1"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
-# description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno, rectpack, orjson & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
+# description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
 # author = "sevenlabs3d"
-# version = "4.1.0"
+# version = "4.2.0"
 # ///
 """
-Orca Customizer Studio — v4.1.0 (by sevenlabs3d)
+Orca Customizer Studio — v4.2.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -83,41 +83,167 @@ except ImportError:
     _TTFont = None  # type: ignore
     _RecordingPen = None  # type: ignore
 
-try:
-    from rectpack import newPacker as _rp_new_packer  # type: ignore
-except ImportError:
-    _rp_new_packer = None  # type: ignore
 
-try:
-    import orjson as _orjson  # type: ignore
-except ImportError:
-    _orjson = None  # type: ignore
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        # Prune rectangles contained inside another free rectangle
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_rp_new_packer = _builtin_new_packer
 
 try:
     from lxml import etree as _lxml_et  # type: ignore
 except ImportError:
     _lxml_et = None  # type: ignore
 
+_JSON_MAX_BYTES = 20 * 1024 * 1024
+
+
+def _json_default(o: Any) -> Any:
+    if hasattr(o, "tolist"):
+        return o.tolist()
+    if hasattr(o, "item"):
+        return o.item()
+    if hasattr(o, "isoformat"):
+        return o.isoformat()
+    if isinstance(o, (bytes, bytearray)):
+        return o.decode("utf-8", errors="replace")
+    if isinstance(o, set):
+        return list(o)
+    raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+
 
 def _fast_dumps(obj: Any) -> str:
-    if _orjson is not None:
-        return _orjson.dumps(obj).decode("utf-8")
-    return json.dumps(obj, separators=(",", ":"))
+    return json.dumps(obj, separators=(",", ":"), default=_json_default)
 
 
 def _fast_loads(raw: Any) -> Any:
     if isinstance(raw, (bytes, bytearray)):
-        if _orjson is not None:
-            return _orjson.loads(raw)
-        return json.loads(raw.decode("utf-8"))
+        if len(raw) > _JSON_MAX_BYTES:
+            raise ValueError("JSON payload exceeds 20 MiB safety limit")
+        raw = raw.decode("utf-8")
     if isinstance(raw, str):
-        if _orjson is not None:
-            return _orjson.loads(raw)
-        return json.loads(raw)
+        if len(raw) > _JSON_MAX_BYTES:
+            raise ValueError("JSON payload exceeds 20 MiB safety limit")
+        try:
+            return json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError("JSON nesting depth exceeded") from exc
     return raw
 
 
-PLUGIN_VERSION = "4.1.0"
+PLUGIN_VERSION = "4.2.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -4117,7 +4243,7 @@ class CustomizerV3Controller:
 # 7. Canva-Style Visual Drag-and-Drop 3D Studio UI (Isolated Dark-Mode CSS)
 # =============================================================================
 PANEL_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v4.1.0</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v4.2.0</title>
 <style>
 :root{--cs-bg:#0b1120;--cs-card:#111827;--cs-card2:#162033;--cs-border:#1f2937;--cs-fg:#f1f5f9;--cs-muted:#94a3b8;--cs-pri:#0ea5e9;--cs-pri2:#38bdf8;--cs-amb:#f59e0b;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
@@ -4213,7 +4339,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v4.1.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v4.2.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
             <optgroup label="Viral Parametric 3D Products (v4.0)">
         <option value="spinning_gear">Spinning Gear Name Keychain (V-Groove PIP)</option>
@@ -7061,7 +7187,7 @@ document.getElementById("btnBatchGo").onclick = () => {
     return out;
   });
   document.getElementById("batchModal").classList.remove("show");
-  showStatus("⏳ Packing " + items.length + " items with rectpack + manifold3d...", "");
+  showStatus("⏳ Packing " + items.length + " items with MaxRects + manifold3d...", "");
   const payload = JSON.parse(JSON.stringify(scene));
   const forceRaised = !!document.getElementById("batchRaised").checked;
   sendMsg({action:"batch_export", scene:payload, rows:rowsPayload, bed_w:bedW, bed_h:bedH, spacing:sp, force_raised:forceRaised});
@@ -7391,7 +7517,7 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v4.1.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v4.2.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
@@ -7468,7 +7594,7 @@ def _run_self_test() -> None:
     assert oe14 == 0 and tr14 > 40, f"v35_hole_bevel failed: oe={oe14} tris={tr14}"
     print(f"  [PASS] v35_hole_bevel: {len(p14)} parts, {tr14} tris, {oe14} open edges")
 
-    # Test 15: v3.5.0 Batch Generator (rectpack Auto-Nest)
+    # Test 15: v3.5.0 Batch Generator (MaxRects Auto-Nest)
     sc15 = {
         "title": "batch_tags",
         "base": {"builder": "plaque", "shape": "pill", "w": 72, "h": 28, "t": 3.0, "color": "#0F172A"},
@@ -7480,7 +7606,7 @@ def _run_self_test() -> None:
         sc15, [("ANA", ""), ("BRUNO", "https://orcaslicer.com"), ("CARLA", ""), ("DIEGO", "")], {}
     )
     assert oe15 == 0 and pc15 >= 4 and tr15 > 100 and len(raw15) > 2000, f"batch failed: oe={oe15} pc={pc15} tris={tr15}"
-    print(f"  [PASS] v35_batch_rectpack: {pc15} parts, {tr15} tris, {oe15} open edges, {len(raw15)} B")
+    print(f"  [PASS] v35_batch_maxrects: {pc15} parts, {tr15} tris, {oe15} open edges, {len(raw15)} B")
 
     # Test 16: v3.5.0 3D Preview JSON Serialization
     p3d_resp = CustomizerV3Controller.handle_message({"action": "preview_3d", "scene": sc14}, lambda _m: None)

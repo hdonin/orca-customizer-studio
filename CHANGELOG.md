@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.2.0] - 2026-12-25
+### Fixed
+- **Windows 11 / OrcaSlicer 2.5.4 Activation Reliability**: Replaced the legacy `rectpack` sdist-only dependency with a built-in pure-Python **MaxRects-BSSF** 2D plate nesting engine (zero sdist build step during `uv` activation).
+
+### Security Hardening & Dependency Updates
+- **Removed `orjson` Dependency**: Replaced `orjson` with Python's built-in `json` module (with NumPy-safe encoding, a 20 MiB payload size guard, and recursion-depth protection), eliminating exposure to unpatched third-party JSON vulnerabilities. All WebGL2 3D previews continue using fast binary Float32 + Base64 transport.
+- **Updated Dependency Pins**: Added minimum security versions for `lxml` (`>=6.2.1`) and `fonttools` (`>=4.69.1`) and pinned `manifold3d` (`<4`) for stable boolean geometry compatibility.
+
 ## [4.1.0] - 2026-12-21
 - **Zero-Popup Runtime Hardening:** Preloaded `copy`, `encodings.cp437`, and `xml.etree.ElementTree` at module startup (alongside `numpy.ma`) to guarantee 0 runtime filesystem `open` audit hooks across all 26 parametric templates and `.3mf` exports.
 

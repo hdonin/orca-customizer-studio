@@ -1,6 +1,6 @@
 **Design, customize, and export watertight multicolor `.3MF` and `.STL` products directly inside OrcaSlicer 2.5+ — 100% offline, with zero cloud uploads.**
 
-Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `rectpack`, **Orca Customizer Studio v4.1.0** unifies **26 ready-to-print parametric 3D templates** inside a native WebGL2 3D-first editor with real-time updates, direct 3D element manipulation, and guaranteed **0 open edges**.
+Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `built-in MaxRects-BSSF`, **Orca Customizer Studio v4.2.0** unifies **26 ready-to-print parametric 3D templates** inside a native WebGL2 3D-first editor with real-time updates, direct 3D element manipulation, and guaranteed **0 open edges**.
 
 ## Highlights
 
@@ -13,7 +13,7 @@ Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `rectpack`, **Orca C
   - **Music / Wi-Fi QR Player Plaque**: Switch between **Music Player** (draggable timeline position, Play/Pause/None button, Prev/Next toggle) and **Wi-Fi Network Sign** (auto-encodes `WIFI:` QR and hides player controls).
 - **Bit-Exact Scannable 3D QR Codes**: ISO/IEC 18004 run-merged box extrusion with a full 4-module Quiet Zone so printed QR codes scan instantly on phones (URLs, YouTube, Wi-Fi, vCards, menus).
 - **Persistent Custom Fonts (`.TTF` / `.OTF`)**: Install your own fonts once and use them across all 26 templates until removed, with crisp `fonttools` vector extrusion and full Latin accents.
-- **60-Item Batch `.3MF` Auto-Nest**: Generate personalized sets in seconds with automatic `rectpack` build-plate nesting, independent multicolor assemblies, and a live `0.20 mm` single-extruder filament swap guide.
+- **60-Item Batch `.3MF` Auto-Nest**: Generate personalized sets in seconds with automatic `built-in MaxRects-BSSF` build-plate nesting, independent multicolor assemblies, and a live `0.20 mm` single-extruder filament swap guide.
 - **Smart Contextual Workspace**: Automatically enables only compatible elements per template (`Text`, `Image`, `QR Code`, `Icon`, `Shape/Hole`, `Loop`, `Hole`, `NFC / Mag`) and adapts automatically to Light or Dark mode.
 
 ## 26 Included Templates
@@ -27,4 +27,8 @@ Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `rectpack`, **Orca C
 
 - **Print-in-Place Gears & Flexi Links**: Tuned for a `0.4 mm` nozzle at `0.20 mm` layer height (`0.30 mm` default clearance). If joints feel tight on your filament, increase clearance by `+0.05–0.10 mm` or enable elephant-foot compensation.
 - **Scannable 3D QR Codes**: Use high-contrast filament colors (such as matte black on matte white) and keep QR size `>= 36 mm` for reliable camera autofocus.
-- **100% Offline & Low-Risk**: Single-file Python plugin (`~386 KiB`), zero network requests, zero runtime file-open popups, and `0` open edges verified across all 22 automated tests.
+- **100% Offline & Low-Risk**: Single-file Python plugin (`~414 KiB`), zero network requests, zero runtime file-open popups, and `0` open edges verified across all 22 automated tests.
+
+---
+
+☕ **Enjoying SevenLabs 3D plugins?** Support ongoing free updates and new tools on [Ko-fi](https://ko-fi.com/sevenlabs3d).
