@@ -1,10 +1,10 @@
-# Orca Customizer Studio (v4.2.0)
+# Orca Customizer Studio (v4.2.1)
 
 **100% Offline, Native 3D-First Product & Customizer Ecosystem inside OrcaSlicer 2.5+** — by **SevenLabs 3D** (`@sevenlabs3d`).
 
 Design, customize, and export **watertight multicolor `.3MF` and `.STL`** files directly inside OrcaSlicer with **0 open edges**, **zero cloud uploads**, **zero runtime file-open popups**, and a strictly **Low-Risk** single-file architecture (`~414 KiB`).
 
-## What's New in v4.2.0
+## What's New in v4.2.1
 
 - **Native 3D-First WebGL2 Viewport**: Real-time shaded 3D editing (`3/4 View`, `Top`, `Front`, `Bottom PEI`, `Explode Z`, `Spin Gears`, `Flip ±45°`) across all **26 templates**.
 - **Direct 3D Manipulation**: Click to select, drag to move, resize corners, rotate via top handle, magnetic center snap, and arrow-key nudge (`0.5 mm` / `2 mm`) directly on the 3D model—with automatic real-time mesh updates.

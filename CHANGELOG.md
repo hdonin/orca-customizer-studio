@@ -1,5 +1,10 @@
 # Changelog
 
+## [4.2.1] - 2026-12-25
+### Fixed
+- **Custom TTF/OTF Font Compatibility (Script & DaFont TTFs):** Added graceful WebView2 `FontFace` fallback (so fonts rejected by Chromium OTS still extrude via Python `fontTools`), fixed TrueType all-off-curve `qCurveTo(..., None)` contours (dots/loops in cursive fonts like *Hello Valentina*), and switched to `DecomposingRecordingPen` for accented/composite glyphs.
+- **Printer-Preserving `.3MF` Export:** Removed `Metadata/project_settings.config` from single-model and batch-plate `.3MF` exports so OrcaSlicer never rejects the archive with *"Invalid configuration file"* / *"No geometry data"* or overwrites active printer, filament, and process presets. Multicolor extruder assignments are preserved cleanly via `Metadata/model_settings.config`.
+
 ## [4.2.0] - 2026-12-25
 ### Fixed
 - **Windows 11 / OrcaSlicer 2.5.4 Activation Reliability**: Replaced the legacy `rectpack` sdist-only dependency with a built-in pure-Python **MaxRects-BSSF** 2D plate nesting engine (zero sdist build step during `uv` activation).

@@ -1,6 +1,6 @@
 **Design, customize, and export watertight multicolor `.3MF` and `.STL` products directly inside OrcaSlicer 2.5+ — 100% offline, with zero cloud uploads.**
 
-Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `built-in MaxRects-BSSF`, **Orca Customizer Studio v4.2.0** unifies **26 ready-to-print parametric 3D templates** inside a native WebGL2 3D-first editor with real-time updates, direct 3D element manipulation, and guaranteed **0 open edges**.
+Built on `manifold3d`, `shapely`, `fonttools`, `segno`, and `built-in MaxRects-BSSF`, **Orca Customizer Studio v4.2.1** unifies **26 ready-to-print parametric 3D templates** inside a native WebGL2 3D-first editor with real-time updates, direct 3D element manipulation, and guaranteed **0 open edges**.
 
 ## Highlights
 

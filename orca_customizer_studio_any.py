@@ -5,7 +5,7 @@
 # name = "Orca Customizer Studio"
 # description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
 # author = "sevenlabs3d"
-# version = "4.2.0"
+# version = "4.2.1"
 # ///
 """
 Orca Customizer Studio — v4.2.0 (by sevenlabs3d)
@@ -79,9 +79,14 @@ except ImportError:
 try:
     from fontTools.ttLib import TTFont as _TTFont  # type: ignore
     from fontTools.pens.recordingPen import RecordingPen as _RecordingPen  # type: ignore
+    try:
+        from fontTools.pens.recordingPen import DecomposingRecordingPen as _DecomposingRecordingPen  # type: ignore
+    except Exception:
+        _DecomposingRecordingPen = None  # type: ignore
 except ImportError:
     _TTFont = None  # type: ignore
     _RecordingPen = None  # type: ignore
+    _DecomposingRecordingPen = None  # type: ignore
 
 
 class _MaxRectsRect:
@@ -243,7 +248,7 @@ def _fast_loads(raw: Any) -> Any:
     return raw
 
 
-PLUGIN_VERSION = "4.2.0"
+PLUGIN_VERSION = "4.2.1"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1238,20 +1243,42 @@ class FontVectorHelper:
                 last = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
                 cur.append(last)
             elif op == "qCurveTo" and pts:
-                p0 = last
-                for idx_q in range(len(pts)):
-                    if idx_q < len(pts) - 1:
-                        p1 = (pts[idx_q][0] * scale + ox, pts[idx_q][1] * scale + oy)
-                        if idx_q == len(pts) - 2:
-                            p2 = (pts[idx_q + 1][0] * scale + ox, pts[idx_q + 1][1] * scale + oy)
-                        else:
-                            nxp = pts[idx_q + 1]
-                            p2 = (0.5 * (p1[0] + nxp[0] * scale + ox), 0.5 * (p1[1] + nxp[1] * scale + oy))
-                        for t in (0.33, 0.67, 1.0):
-                            mt = 1.0 - t
-                            cur.append((mt*mt*p0[0] + 2*mt*t*p1[0] + t*t*p2[0], mt*mt*p0[1] + 2*mt*t*p1[1] + t*t*p2[1]))
+                # Handle TrueType all-off-curve closed loops where pts[-1] is None
+                if pts[-1] is None:
+                    off = [(p[0] * scale + ox, p[1] * scale + oy) for p in pts[:-1] if p is not None]
+                    if len(off) >= 2:
+                        if len(cur) >= 3:
+                            polys.append(cur)
+                        p0 = (0.5 * (off[-1][0] + off[0][0]), 0.5 * (off[-1][1] + off[0][1]))
+                        cur = [p0]
+                        for idx_q in range(len(off)):
+                            p1 = off[idx_q]
+                            nx = off[(idx_q + 1) % len(off)]
+                            p2 = (0.5 * (p1[0] + nx[0]), 0.5 * (p1[1] + nx[1]))
+                            for t in (0.33, 0.67, 1.0):
+                                mt = 1.0 - t
+                                cur.append((mt*mt*p0[0] + 2*mt*t*p1[0] + t*t*p2[0], mt*mt*p0[1] + 2*mt*t*p1[1] + t*t*p2[1]))
+                            p0 = p2
+                        last = p0
+                else:
+                    p0 = last
+                    if len(pts) == 1:
+                        p2 = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
+                        cur.append(p2)
                         p0 = p2
-                last = p0
+                    else:
+                        for idx_q in range(len(pts) - 1):
+                            p1 = (pts[idx_q][0] * scale + ox, pts[idx_q][1] * scale + oy)
+                            if idx_q == len(pts) - 2:
+                                p2 = (pts[idx_q + 1][0] * scale + ox, pts[idx_q + 1][1] * scale + oy)
+                            else:
+                                nxp = pts[idx_q + 1]
+                                p2 = (0.5 * (p1[0] + nxp[0] * scale + ox), 0.5 * (p1[1] + nxp[1] * scale + oy))
+                            for t in (0.33, 0.67, 1.0):
+                                mt = 1.0 - t
+                                cur.append((mt*mt*p0[0] + 2*mt*t*p1[0] + t*t*p2[0], mt*mt*p0[1] + 2*mt*t*p1[1] + t*t*p2[1]))
+                            p0 = p2
+                    last = p0
             elif op == "curveTo" and len(pts) >= 3:
                 p0 = last
                 p1 = (pts[0][0] * scale + ox, pts[0][1] * scale + oy)
@@ -1294,7 +1321,7 @@ class FontVectorHelper:
                     gname = cmap.get(ord(ch))
                     adv = float(hmtx.get(gname, (upm * 0.5, 0))[0]) if gname else upm * 0.45
                     if gname and gname in gset:
-                        pen = _RecordingPen()
+                        pen = _DecomposingRecordingPen(gset) if _DecomposingRecordingPen is not None else _RecordingPen()
                         gset[gname].draw(pen)
                         line_polys.extend(cls._flatten_pen(pen.value, 1.0, adv_sum, -li * line_h))
                     adv_sum += adv
@@ -1309,7 +1336,20 @@ class FontVectorHelper:
             rh = max(1e-3, max(all_y) - min(all_y))
             cx0, cy0 = 0.5 * (min(all_x) + max(all_x)), 0.5 * (min(all_y) + max(all_y))
             sc = min(target_w / rw, target_h / rh)
-            return [[((px - cx0) * sc, (py - cy0) * sc) for px, py in pl] for pl in raw_polys]
+            scaled = [[((px - cx0) * sc, (py - cy0) * sc) for px, py in pl] for pl in raw_polys]
+            # Normalize TrueType CW outer contours to CCW (positive signed area) for Manifold3D
+            # so cursive overlapping strokes union cleanly with zero holes under Positive/NonZero fill.
+            def _sarea(poly):
+                a = 0.0
+                n = len(poly)
+                for k in range(n):
+                    x1, y1 = poly[k]
+                    x2, y2 = poly[(k + 1) % n]
+                    a += x1 * y2 - x2 * y1
+                return 0.5 * a
+            if sum(_sarea(pl) for pl in scaled) < 0.0:
+                scaled = [list(reversed(pl)) for pl in scaled]
+            return scaled
         except Exception:
             return []
 
@@ -3544,7 +3584,7 @@ class CustomizerV3Engine:
         for lyr in layers:
             if lyr.get("hidden") or lyr.get("type") in ("loop", "nfc", "hole"):
                 continue
-            _, fb = cls._build_layer_cs(lyr, image_cache, mono_relief=(builder in ("paper_embosser", "cookie_cutter", "rubber_stamp")))
+            _, fb = cls._build_layer_cs(lyr, image_cache, mono_relief=(builder in ("paper_embosser", "cookie_cutter", "rubber_stamp")), font_cache=font_cache)
             if fb is None:
                 continue
             lx, ly = float(lyr.get("x", 0.0)), float(lyr.get("y", 0.0))
@@ -3903,14 +3943,13 @@ class CustomizerV3Engine:
                 model_xml_bytes = model_xml_str.encode("utf-8")
         else:
             model_xml_bytes = model_xml_str.encode("utf-8")
-        proj_cfg = CustomizerV3Engine._build_live_project_settings(clean_pal)
+        # Printer-preserving .3MF: NEVER write Metadata/project_settings.config so active
+        # printer, filament, and process settings in OrcaSlicer are never overwritten or rejected.
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct)
             zf.writestr("_rels/.rels", rels)
             zf.writestr("3D/3dmodel.model", model_xml_bytes)
             zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
-            if proj_cfg:
-                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -3991,14 +4030,13 @@ class CustomizerV3Engine:
                 '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
                 '</Relationships>')
         buf = io.BytesIO()
-        proj_cfg = CustomizerV3Engine._build_live_project_settings(clean_pal)
+        # Printer-preserving .3MF: NEVER write Metadata/project_settings.config so active
+        # printer, filament, and process settings in OrcaSlicer are never overwritten or rejected.
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct)
             zf.writestr("_rels/.rels", rels)
             zf.writestr("3D/3dmodel.model", "\n".join(xml))
             zf.writestr("Metadata/model_settings.config", "\n".join(settings_lines))
-            if proj_cfg:
-                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -6355,9 +6393,16 @@ document.getElementById("fontUpload").onchange = ev => {
       const buf = e.target.result;
       const fid = "fnt_" + Date.now();
       const fam = "OrcaCust_" + fid;
-      const ff = new FontFace(fam, buf);
-      await ff.load();
-      document.fonts.add(ff);
+      let previewLoaded = false;
+      try {
+        const ff = new FontFace(fam, buf);
+        await ff.load();
+        document.fonts.add(ff);
+        previewLoaded = true;
+      } catch (_ffErr) {
+        // Some DaFont/cursive TTFs fail WebView2 OTS sanitizer in 2D canvas,
+        // but still extrude cleanly in the Python fontTools 3D vector engine.
+      }
       const bytes = new Uint8Array(buf);
       let bin = "";
       for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
