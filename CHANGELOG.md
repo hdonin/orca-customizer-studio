@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.3.0] - 2026-12-27
+
+### Added
+- **Installed System Fonts Scanner (Windows / macOS / Linux):** Automatically lists up to 250 installed `.TTF`/`.OTF` fonts from your computer directly inside the font dropdown (zero permission popups during listing; chosen fonts are cached in memory for instant 3D extrusion while preserving custom `.TTF`/`.OTF` upload).
+- **1-Click Font Contour Keychain Template & Recipe:** New flagship preset (`Font Contour Keychain`) that automatically hugs the exact silhouette of any text and font, paired with a smart **auto-docked keyring loop** welded cleanly to the real left contour edge (never floats or clips letters regardless of name length or cursive font).
+- **Optional Custom Export Folder:** Save `.3MF` and `.STL` exports directly to a custom folder on disk (localized in all 7 languages) with automatic fallback to Instant Download.
+
 ## [4.2.1] - 2026-12-25
 ### Fixed
 - **Custom TTF/OTF Font Compatibility (Script & DaFont TTFs):** Added graceful WebView2 `FontFace` fallback (so fonts rejected by Chromium OTS still extrude via Python `fontTools`), fixed TrueType all-off-curve `qCurveTo(..., None)` contours (dots/loops in cursive fonts like *Hello Valentina*), and switched to `DecomposingRecordingPen` for accented/composite glyphs.

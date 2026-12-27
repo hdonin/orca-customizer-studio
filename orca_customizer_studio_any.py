@@ -5,10 +5,10 @@
 # name = "Orca Customizer Studio"
 # description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
 # author = "sevenlabs3d"
-# version = "4.2.1"
+# version = "4.3.0"
 # ///
 """
-Orca Customizer Studio — v4.2.0 (by sevenlabs3d)
+Orca Customizer Studio — v4.3.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -23,7 +23,9 @@ import xml.etree.ElementTree as _ET  # noqa: F401
 import collections
 import io
 import json
+import hashlib
 import math
+import os
 import re
 import struct
 import time
@@ -248,7 +250,7 @@ def _fast_loads(raw: Any) -> Any:
     return raw
 
 
-PLUGIN_VERSION = "4.2.1"
+PLUGIN_VERSION = "4.3.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -2929,6 +2931,46 @@ class CustomizerV3Engine:
                         if str(lyr.get("mode", "raise")) != "cut":
                             art_cs_all.append(cs_t)
 
+            # In auto_contour mode, snugly pull side icons/images + left/right loops toward
+            # the main text's actual rendered edges (fixes gaps on shorter Batch names like "JOÃO" / "ADÉLIA")
+            loop_dx_left = 0.0
+            loop_dx_right = 0.0
+            txt_bounds_x = None
+            if bool(scene.get("_batch_autosnug", False)) and b_shape == "auto_contour" and len(art_items) >= 2:
+                txt_xs = []
+                for _lyr, _cs, _hx in art_items:
+                    if _lyr.get("type") == "text" and str(_lyr.get("mode", "raise")) != "cut":
+                        _tb = _cs.bounds()
+                        txt_xs.append((float(_tb[0]), float(_tb[2])))
+                if txt_xs:
+                    t_min_x = min(a for a, _ in txt_xs)
+                    t_max_x = max(b for _, b in txt_xs)
+                    txt_bounds_x = (t_min_x, t_max_x)
+                    snug_gap = max(0.8, min(1.8, contour_margin * 0.38))
+                    new_art_items = []
+                    new_art_cs_all = []
+                    for _lyr, _cs, _hx in art_items:
+                        _lt = _lyr.get("type")
+                        _dx = 0.0
+                        if _lt in ("icon", "image", "qr") and str(_lyr.get("mode", "raise")) != "cut":
+                            _ib = _cs.bounds()
+                            _imin, _imax = float(_ib[0]), float(_ib[2])
+                            if _imax < t_min_x - snug_gap:
+                                _dx = (t_min_x - snug_gap) - _imax
+                                if abs(_dx) > abs(loop_dx_left):
+                                    loop_dx_left = _dx
+                            elif _imin > t_max_x + snug_gap:
+                                _dx = (t_max_x + snug_gap) - _imin
+                                if abs(_dx) > abs(loop_dx_right):
+                                    loop_dx_right = _dx
+                        if abs(_dx) > 0.05:
+                            _cs = _cs.translate((_dx, 0.0))
+                        new_art_items.append((_lyr, _cs, _hx))
+                        if str(_lyr.get("mode", "raise")) != "cut":
+                            new_art_cs_all.append(_cs)
+                    art_items = new_art_items
+                    art_cs_all = new_art_cs_all
+
             cs_art_union = cls._union_cs(art_cs_all)
 
             # Build base 2D CrossSection
@@ -2936,6 +2978,59 @@ class CustomizerV3Engine:
                 cs_base = SmoothVectorizer.cs_offset(cs_art_union, contour_margin)
                 if cs_base is None or cs_base.is_empty():
                     cs_base = m3d.CrossSection([base_poly])
+                else:
+                    # Auto-bridge any disconnected contour islands (e.g. short names like "JOÃO" + side icon)
+                    try:
+                        comps = cs_base.decompose()
+                        if len(comps) > 1:
+                            bridge_r = max(2.2, min(5.5, contour_margin * 0.72))
+                            connected = [comps[0]]
+                            remaining = list(comps[1:])
+                            while remaining:
+                                best_d2 = 1e18
+                                best_pair = None
+                                best_rem_i = 0
+                                conn_pts = []
+                                for cc in connected:
+                                    for pl in cc.to_polygons():
+                                        step_p = max(1, len(pl) // 48)
+                                        for pt in pl[::step_p]:
+                                            conn_pts.append((float(pt[0]), float(pt[1])))
+                                for ri, rc in enumerate(remaining):
+                                    rem_pts = []
+                                    for pl in rc.to_polygons():
+                                        step_p = max(1, len(pl) // 48)
+                                        for pt in pl[::step_p]:
+                                            rem_pts.append((float(pt[0]), float(pt[1])))
+                                    for ax, ay in conn_pts:
+                                        for bx, by in rem_pts:
+                                            d2 = (bx - ax) ** 2 + (by - ay) ** 2
+                                            if d2 < best_d2:
+                                                best_d2 = d2
+                                                best_pair = ((ax, ay), (bx, by))
+                                                best_rem_i = ri
+                                if best_pair is not None:
+                                    (ax, ay), (bx, by) = best_pair
+                                    ang_b = math.atan2(by - ay, bx - ax)
+                                    nx_b, ny_b = -math.sin(ang_b) * bridge_r, math.cos(ang_b) * bridge_r
+                                    ux_b, uy_b = math.cos(ang_b) * 1.2, math.sin(ang_b) * 1.2
+                                    bar = [
+                                        (ax - ux_b + nx_b, ay - uy_b + ny_b),
+                                        (bx + ux_b + nx_b, by + uy_b + ny_b),
+                                        (bx + ux_b - nx_b, by + uy_b - ny_b),
+                                        (ax - ux_b - nx_b, ay - uy_b - ny_b),
+                                    ]
+                                    if SmoothVectorizer._signed_area(bar) < 0.0:
+                                        bar.reverse()
+                                    cs_bridge = (
+                                        m3d.CrossSection([bar])
+                                        + m3d.CrossSection([SmoothVectorizer.circle_poly(ax, ay, bridge_r, bridge_r, 16)])
+                                        + m3d.CrossSection([SmoothVectorizer.circle_poly(bx, by, bridge_r, bridge_r, 16)])
+                                    )
+                                    cs_base = cs_base + cs_bridge
+                                connected.append(remaining.pop(best_rem_i))
+                    except Exception:
+                        pass
             elif b_shape in ("wreath_circle", "wreath_hex"):
                 cs_outer = m3d.CrossSection([base_poly])
                 ring_w = max(5.5, min(bw, bh) * 0.11)
@@ -3398,7 +3493,17 @@ class CustomizerV3Engine:
                 if ltype == "loop":
                     od = max(6.0, min(20.0, float(lyr.get("od", 10.4))))
                     id_ = max(2.0, min(od - 2.4, float(lyr.get("id_mm", 4.8))))
-                    px_l = -lx if is_mirror else lx
+                    if bool(lyr.get("auto_dock", False)):
+                        px_l = (max_x_b + od * 0.22) if is_mirror else (min_x_b - od * 0.22)
+                        ly = cy_b
+                        lyr["_docked_xy"] = [round((-px_l if is_mirror else px_l), 1), round(ly, 1)]
+                    else:
+                        px_l = -lx if is_mirror else lx
+                        if txt_bounds_x is not None:
+                            if loop_dx_left > 0.05 and px_l < txt_bounds_x[0]:
+                                px_l += loop_dx_left
+                            elif loop_dx_right < -0.05 and px_l > txt_bounds_x[1]:
+                                px_l += loop_dx_right
                     near_pt = (cx_b, cy_b)
                     best_d2 = 1e18
                     for poly in cs_base.to_polygons():
@@ -3651,6 +3756,7 @@ class CustomizerV3Engine:
         for idx, row_d in enumerate(clean_rows):
             nm, qrt = row_d["name"], row_d["qr"]
             sc_i = json.loads(json.dumps(scene))
+            sc_i["_batch_autosnug"] = True
             if force_raised:
                 b_i = sc_i.get("base", {}) or {}
                 if str(b_i.get("print_mode", "raised")).lower() == "face_down":
@@ -3756,6 +3862,96 @@ class CustomizerV3Engine:
 
         raw = cls.export_batch_3mf_bytes(groups, all_pal, title=str(scene.get("title", "batch_v35")))
         return raw, tot_parts, tot_tris, tot_oe
+
+    @staticmethod
+    def _match_live_filament_slots(clean_pal: Sequence[str], override_filaments: Optional[Sequence[str]] = None) -> List[int]:
+        """Map each Studio palette hex color to the closest active filament slot (1-based)
+        currently loaded in the user's OrcaSlicer project, without ever writing
+        Metadata/project_settings.config (100% printer-preserving)."""
+        n = len(clean_pal)
+        fallback = [i + 1 for i in range(n)]
+        fil_cols: List[str] = []
+        if override_filaments is not None:
+            fil_cols = [str(c) for c in override_filaments if str(c).strip()]
+        elif orca and hasattr(orca, "host"):
+            def _parse_fc(raw_v: Any) -> List[str]:
+                if isinstance(raw_v, (list, tuple)):
+                    return [str(c).strip() for c in raw_v if str(c).strip()]
+                if isinstance(raw_v, str) and raw_v.strip():
+                    s = raw_v.strip().strip("[]")
+                    out = []
+                    for tok in re.split(r"[;,]+", s):
+                        t = tok.strip().strip('"').strip("'")
+                        if t:
+                            out.append(t)
+                    return out
+                return []
+            try:
+                bundle = orca.host.preset_bundle() if hasattr(orca.host, "preset_bundle") else None
+                if bundle is not None:
+                    for key_try in ("filament_colour", "default_filament_colour"):
+                        if hasattr(bundle, "full_config_value"):
+                            fil_cols = _parse_fc(bundle.full_config_value(key_try))
+                            if len(fil_cols) >= 2:
+                                break
+                    if len(fil_cols) < 2 and hasattr(bundle, "current_filament_presets"):
+                        tmp_cols = []
+                        for fp in (bundle.current_filament_presets() or []):
+                            if fp is None:
+                                continue
+                            c_val = None
+                            for getter in ("config_value", "get_value"):
+                                if hasattr(fp, getter):
+                                    for k_try in ("filament_colour", "default_filament_colour"):
+                                        try:
+                                            v_try = getattr(fp, getter)(k_try)
+                                            parsed = _parse_fc(v_try)
+                                            if parsed:
+                                                c_val = parsed[0]
+                                                break
+                                        except Exception:
+                                            pass
+                                if c_val:
+                                    break
+                            if c_val:
+                                tmp_cols.append(c_val)
+                        if len(tmp_cols) >= 2:
+                            fil_cols = tmp_cols
+                if len(fil_cols) < 2 and hasattr(orca.host, "preset"):
+                    prj = getattr(orca.host.preset, "project", None) or getattr(orca.host.preset, "filament", None)
+                    if prj and hasattr(prj, "full_config_value"):
+                        fil_cols = _parse_fc(prj.full_config_value("filament_colour"))
+            except Exception:
+                fil_cols = []
+        if len(fil_cols) < 2:
+            return fallback
+
+        def _hex_to_rgb(hx: str) -> Tuple[int, int, int]:
+            s = re.sub(r"[^0-9A-Fa-f]", "", str(hx or "808080"))[:6].ljust(6, "0")
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+        def _col_dist2(a: Tuple[int, int, int], b: Tuple[int, int, int]) -> float:
+            rm = 0.5 * (a[0] + b[0])
+            dr, dg, db = a[0] - b[0], a[1] - b[1], a[2] - b[2]
+            return (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db
+
+        fil_rgb = [_hex_to_rgb(c) for c in fil_cols]
+        used: set = set()
+        slots: List[int] = []
+        for hx in clean_pal:
+            target = _hex_to_rgb(hx)
+            best_i = 0
+            best_score = 1e18
+            for fi, frgb in enumerate(fil_rgb):
+                d2 = _col_dist2(target, frgb)
+                pen = 22000.0 if (fi in used and len(used) < len(fil_rgb)) else 0.0
+                if d2 + pen < best_score:
+                    best_score = d2 + pen
+                    best_i = fi
+            used.add(best_i)
+            slots.append(best_i + 1)
+        CustomizerV3Engine._last_filament_info = f"{len(fil_cols)}fil->{slots}"
+        return slots
 
     @staticmethod
     def _build_live_project_settings(clean_pal: Sequence[str]) -> Optional[str]:
@@ -3876,6 +4072,7 @@ class CustomizerV3Engine:
             xml.append(f'      <m:color color="{h}FF"/>')
         xml.append('    </m:colorgroup>')
 
+        live_slots = CustomizerV3Engine._match_live_filament_slots(clean_pal)
         next_oid = 2
         asm_entries: List[Tuple[int, str, float, float, List[Tuple[int, str, int]]]] = []
         for g_name, g_parts, tx, ty in groups:
@@ -3886,7 +4083,7 @@ class CustomizerV3Engine:
                 next_oid += 1
                 cidx = max(0, min(len(clean_pal) - 1, int(p.get("color_idx", 0))))
                 nm = re.sub(r"[<>&\"']", "", str(p.get("name", f"Part_{oid}")))[:64] or f"Part_{oid}"
-                part_metas.append((oid, nm, cidx + 1))
+                part_metas.append((oid, nm, live_slots[cidx]))
                 verts = p["mesh"].verts
                 tris = p["mesh"].tris
                 xml.append(f'    <object id="{oid}" name="{nm}" type="model" pid="1" pindex="{cidx}"><mesh><vertices>')
@@ -3914,7 +4111,7 @@ class CustomizerV3Engine:
         for asm_id, g_clean, _, _, part_metas in asm_entries:
             settings_lines.append(f'  <object id="{asm_id}">')
             settings_lines.append(f'    <metadata key="name" value="{g_clean}"/>')
-            settings_lines.append('    <metadata key="extruder" value="1"/>')
+            settings_lines.append(f'    <metadata key="extruder" value="{live_slots[0]}"/>')
             for oid, nm, ext_id in part_metas:
                 settings_lines.append(f'    <part id="{oid}" subtype="normal_part">')
                 settings_lines.append(f'      <metadata key="name" value="{nm}"/>')
@@ -3977,12 +4174,13 @@ class CustomizerV3Engine:
             xml.append(f'      <m:color color="{h}FF"/>')
         xml.append('    </m:colorgroup>')
 
+        live_slots = CustomizerV3Engine._match_live_filament_slots(clean_pal)
         comp_meta: List[Tuple[int, str, int]] = []
         for idx, p in enumerate(valid):
             oid = idx + 2
             cidx = max(0, min(len(clean_pal) - 1, int(p.get("color_idx", 0))))
             nm = re.sub(r'[<>&"\']', "", str(p.get("name", f"Part_{idx + 1}")))[:64] or f"Part_{idx + 1}"
-            comp_meta.append((oid, nm, cidx + 1))
+            comp_meta.append((oid, nm, live_slots[cidx]))
             verts = p["mesh"].verts
             tris = p["mesh"].tris
             xml.append(f'    <object id="{oid}" name="{nm}" type="model" pid="1" pindex="{cidx}"><mesh><vertices>')
@@ -4009,7 +4207,7 @@ class CustomizerV3Engine:
             '<config>',
             f'  <object id="{asm_id}">',
             f'    <metadata key="name" value="{clean_title}"/>',
-            '    <metadata key="extruder" value="1"/>',
+            f'    <metadata key="extruder" value="{live_slots[0]}"/>',
         ]
         for oid, nm, ext_id in comp_meta:
             settings_lines.append(f'    <part id="{oid}" subtype="normal_part">')
@@ -4074,17 +4272,103 @@ class CustomizerV3Controller:
     _image_cache: Dict[str, Any] = {}
     _font_cache: Dict[str, bytes] = {}
 
+    _sys_fonts_index: Dict[str, Tuple[str, str]] = {}
+
+    @classmethod
+    def _list_system_fonts(cls) -> List[Dict[str, str]]:
+        """Filename-only scan of installed system/user fonts (ZERO open() calls during listing)."""
+        friendly_map = {
+            "arial": "Arial", "arialbd": "Arial Bold", "ariali": "Arial Italic", "arialbi": "Arial Bold Italic",
+            "ariblk": "Arial Black", "impact": "Impact", "comic": "Comic Sans MS", "comicbd": "Comic Sans MS Bold",
+            "georgia": "Georgia", "georgiab": "Georgia Bold", "times": "Times New Roman", "timesbd": "Times New Roman Bold",
+            "verdana": "Verdana", "verdanab": "Verdana Bold", "trebuc": "Trebuchet MS", "trebucbd": "Trebuchet MS Bold",
+            "calibri": "Calibri", "calibrib": "Calibri Bold", "cambria": "Cambria", "cambriab": "Cambria Bold",
+            "consola": "Consolas", "consolab": "Consolas Bold", "segoeui": "Segoe UI", "segoeuib": "Segoe UI Bold",
+            "segoesc": "Segoe Script", "segoescb": "Segoe Script Bold", "segoepr": "Segoe Print", "segoeprb": "Segoe Print Bold",
+            "brushsci": "Brush Script MT", "gabriola": "Gabriola", "freestyle": "Freestyle Script",
+            "cooper": "Cooper Black", "coopbl": "Cooper Black", "bauhs93": "Bauhaus 93", "jokerman": "Jokerman",
+            "papyrus": "Papyrus", "rock": "Rockwell", "rockb": "Rockwell Bold", "ebrima": "Ebrima",
+            "framd": "Franklin Gothic Medium", "tahoma": "Tahoma", "tahomabd": "Tahoma Bold",
+            "palatino": "Palatino", "pala": "Palatino Linotype", "palab": "Palatino Bold",
+        }
+        dirs: List[str] = []
+        win_dir = os.environ.get("WINDIR") or "C:/Windows"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        home = os.path.expanduser("~")
+        for d in (
+            os.path.join(win_dir, "Fonts"),
+            os.path.join(local_app, "Microsoft", "Windows", "Fonts") if local_app else "",
+            "/Library/Fonts",
+            os.path.join(home, "Library", "Fonts"),
+            "/System/Library/Fonts/Supplemental",
+            "/usr/share/fonts",
+            os.path.join(home, ".local", "share", "fonts"),
+        ):
+            if d and os.path.isdir(d):
+                dirs.append(d)
+        found: Dict[str, Tuple[str, str]] = {}
+        seen_names: set = set()
+        for root_dir in dirs:
+            try:
+                for cur_root, _subdirs, files in os.walk(root_dir):
+                    for fn in files:
+                        low = fn.lower()
+                        if not (low.endswith(".ttf") or low.endswith(".otf")):
+                            continue
+                        stem = os.path.splitext(fn)[0]
+                        stem_low = stem.lower()
+                        if stem_low in friendly_map:
+                            disp = friendly_map[stem_low]
+                        else:
+                            disp = re.sub(r"[_\-]+", " ", stem)
+                            disp = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", disp).strip()
+                        if not disp or disp.lower() in seen_names:
+                            continue
+                        seen_names.add(disp.lower())
+                        full_path = os.path.join(cur_root, fn)
+                        fid = "sys_" + hashlib.sha1(full_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                        found[fid] = (disp, full_path)
+            except Exception:
+                continue
+        cls._sys_fonts_index = found
+        items = [{"id": fid, "name": disp} for fid, (disp, _p) in found.items()]
+        items.sort(key=lambda x: x["name"].lower())
+        return items
+
+    @staticmethod
+    def _save_to_custom_dir(raw: bytes, filename: str, export_mode: str, custom_dir: str) -> Optional[str]:
+        if str(export_mode or "").strip().lower() != "custom_dir":
+            return None
+        target_dir = os.path.expanduser(str(custom_dir or "").strip())
+        if not target_dir or not os.path.isdir(target_dir):
+            return None
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", os.path.basename(filename or "customizer.3mf"))
+        out_path = os.path.join(target_dir, safe_name)
+        try:
+            with open(out_path, "wb") as fp:
+                fp.write(raw)
+            return out_path
+        except Exception:
+            return None
+
+
     @classmethod
     def render_html(cls) -> str:
-        lang = "en"
-        if orca and hasattr(orca, "get_language"):
-            try:
-                lc = str(orca.get_language() or "en").lower()[:2]
-                if lc in ("en", "pt", "es", "de", "fr", "zh", "ja"):
-                    lang = lc
-            except Exception:
-                pass
-        return PANEL_HTML.replace("__INIT_LANG__", lang)
+        cfg = _load_v3_cfg()
+        lang = str(cfg.get("ui_language", "auto")).lower()[:2]
+        if lang not in ("en", "pt", "es", "de", "fr", "zh", "ja"):
+            lang = "en"
+            if orca and hasattr(orca, "get_language"):
+                try:
+                    lc = str(orca.get_language() or "en").lower()[:2]
+                    if lc in ("en", "pt", "es", "de", "fr", "zh", "ja"):
+                        lang = lc
+                except Exception:
+                    pass
+        html = PANEL_HTML.replace("__INIT_LANG__", lang)
+        html = html.replace("__INIT_EXP_MODE__", json.dumps(str(cfg.get("export_mode", "download"))))
+        html = html.replace("__INIT_EXP_DIR__", json.dumps(str(cfg.get("custom_export_dir", ""))))
+        return html
 
     @classmethod
     def open_or_show_dock(cls, cap: Any) -> Any:
@@ -4172,6 +4456,33 @@ class CustomizerV3Controller:
                 post_fn(resp)
                 return resp
 
+            if act == "list_system_fonts":
+                fonts_list = cls._list_system_fonts()
+                resp = {"type": "system_fonts_ready", "ok": True, "fonts": fonts_list}
+                post_fn(resp)
+                return resp
+
+            if act == "load_system_font":
+                fid = str(data.get("font_id", "")).strip()
+                if not cls._sys_fonts_index:
+                    cls._list_system_fonts()
+                entry = cls._sys_fonts_index.get(fid)
+                if not entry:
+                    err = {"type": "error", "ok": False, "message": "System font not found."}
+                    post_fn(err)
+                    return err
+                disp, fpath = entry
+                if fid not in cls._font_cache:
+                    with open(fpath, "rb") as fp:
+                        cls._font_cache[fid] = fp.read()
+                resp = {
+                    "type": "font_ready", "ok": True, "font_id": fid, "font_name": disp,
+                    "font_b64": base64.b64encode(cls._font_cache[fid]).decode("ascii"),
+                    "is_system": True,
+                }
+                post_fn(resp)
+                return resp
+
             if act == "upload_font":
                 fid = str(data.get("font_id", "font1"))
                 fb64 = str(data.get("font_b64", ""))
@@ -4214,11 +4525,17 @@ class CustomizerV3Controller:
                             max_b[k] = max(max_b[k], float(hi[k]))
                 if min_b[0] > max_b[0]:
                     min_b, max_b = [-40.0, -20.0, 0.0], [40.0, 20.0, 4.0]
+                docked_loops = {
+                    str(l.get("id")): l["_docked_xy"]
+                    for l in (scene.get("layers") or [])
+                    if isinstance(l, dict) and l.get("id") and "_docked_xy" in l
+                }
                 resp = {
                     "type": "preview_3d_ready", "ok": True,
                     "parts": bundles, "bounds": {"min": min_b, "max": max_b},
                     "total_tris": tot_tris, "open_edges": open_e,
                     "layer_swaps": swaps, "meta": extra_meta,
+                    "docked_loops": docked_loops,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 }
                 post_fn(resp)
@@ -4237,11 +4554,14 @@ class CustomizerV3Controller:
                     bed_w=bed_w, bed_h=bed_h, spacing=spacing, force_raised=force_raised,
                 )
                 slug = str(scene.get("title", "batch_v35")).strip().lower().replace(" ", "_") or "batch_v35"
+                fname_b = f"orca_{slug}_batch_{min(60, max(1, len(raw_rows)))}.3mf"
+                saved_p = cls._save_to_custom_dir(raw, fname_b, str(data.get("export_mode", "download")), str(data.get("custom_export_dir", "")))
                 resp = {
                     "type": "export_ready", "ok": True,
-                    "filename": f"orca_{slug}_batch_{min(60, max(1, len(raw_rows)))}.3mf",
+                    "filename": fname_b,
+                    "saved_path": saved_p or "",
                     "mime": "model/3mf",
-                    "b64": base64.b64encode(raw).decode("ascii"),
+                    "b64": "" if saved_p else base64.b64encode(raw).decode("ascii"),
                     "parts_count": pcnt, "total_tris": tot_tris, "open_edges": open_e,
                     "engine": ("manifold3d" if m3d is not None else "native"),
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -4258,11 +4578,14 @@ class CustomizerV3Controller:
                 tot_tris = sum(len(p["mesh"].tris) for p in parts)
                 slug = str(scene.get("title", "customizer_v3")).strip().lower().replace(" ", "_") or "customizer_v3"
                 raw = CustomizerV3Engine.export_stl_bytes(parts) if fmt == "stl" else CustomizerV3Engine.export_3mf_bytes(parts, pal, title=slug)
+                fname_e = f"orca_{slug}.{fmt}"
+                saved_p = cls._save_to_custom_dir(raw, fname_e, str(data.get("export_mode", "download")), str(data.get("custom_export_dir", "")))
                 resp = {
                     "type": "export_ready", "ok": True,
-                    "filename": f"orca_{slug}.{fmt}",
+                    "filename": fname_e,
+                    "saved_path": saved_p or "",
                     "mime": "model/stl" if fmt == "stl" else "model/3mf",
-                    "b64": base64.b64encode(raw).decode("ascii"),
+                    "b64": "" if saved_p else base64.b64encode(raw).decode("ascii"),
                     "parts_count": len(parts), "total_tris": tot_tris, "open_edges": open_e,
                     "engine": ("manifold3d" if m3d is not None else "native"),
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -4377,7 +4700,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v4.2.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v4.3.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
             <optgroup label="Viral Parametric 3D Products (v4.0)">
         <option value="spinning_gear">Spinning Gear Name Keychain (V-Groove PIP)</option>
@@ -4388,6 +4711,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
         <option value="music_plaque">Music / Wi-Fi QR Player Plaque</option>
       </optgroup>
       <optgroup label="Keychains, Beads &amp; Tags">
+        <option value="kc_font_contour">Font Contour Keychain (Hugs Text + Auto Loop)</option>
         <option value="keychain">Keychain / Name Tag</option>
         <option value="pet_tag">Pet Tag (Dog Bone)</option>
         <option value="kc_monogram">Monogram + Script (Auto-Contour)</option>
@@ -4428,7 +4752,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
     <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap" data-i18n="snap">Snap</button>
     <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View" data-i18n="front">Front</button>
     <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON" data-i18n="projects">Projects</button>
-    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (26)" data-i18n="gallery">Gallery (26)</button>
+    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (27)" data-i18n="gallery">Gallery (27)</button>
     <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator up to 60 items (Auto-Nest)" data-i18n="batch">Batch (60)</button>
     <div style="flex:1;"></div>
     <select id="themeSel" title="Theme" style="width:74px;"><option value="auto" data-i18n="th_auto">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
@@ -4439,6 +4763,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
   </div>
   <div class="recipes">
     <span class="rec-lbl" data-i18n="recipes_lbl">1-Click Recipes:</span>
+    <button type="button" class="recbtn" data-recipe="kc_font_contour" data-i18n="rec_font_kc">Font Contour Keychain</button>
     <button type="button" class="recbtn" data-recipe="spinning_gear" data-i18n="rec_gear">Spinning Gear Keychain</button>
     <button type="button" class="recbtn" data-recipe="flexi_name" data-i18n="rec_flexi">Flexi Name Keychain</button>
     <button type="button" class="recbtn" data-recipe="dual_illusion" data-i18n="rec_dual">Dual Name Illusion</button>
@@ -4506,6 +4831,8 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
   <div class="botbar">
     <button type="button" class="tbtn pri" id="btn3mf" data-i18n="btn_3mf">⬇️ Export Multicolor .3MF</button>
     <button type="button" class="tbtn" id="btnStl" style="padding:6px 12px;" data-i18n="btn_stl">⬇️ Export .STL</button>
+    <label class="chk" style="margin:0;white-space:nowrap;font-size:11px;"><input type="checkbox" id="chkExpDir"> <span data-i18n="exp_dir_lbl">Save to folder</span></label>
+    <input type="text" id="inpExpDir" placeholder="Optional export folder path" style="display:none;width:185px;padding:3px 7px;font-size:11px;border-radius:6px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);">
     <span id="estBadge" class="est-pill">~12g PLA · 2 colors · 0-Error</span>
     <div id="statusBox" class="status">Ready · Drag any element freely on the canvas!</div>
   </div>
@@ -4514,11 +4841,11 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <div class="modal-bg" id="galleryModal">
   <div class="modal" style="max-width:740px;">
     <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong style="font-size:13.5px;color:#38bdf8;"><span data-i18n="gal_title">Orca Customizer Studio v4.1 · Template Gallery (26)</span></strong>
+      <strong style="font-size:13.5px;color:#38bdf8;"><span data-i18n="gal_title">Orca Customizer Studio v4.3 · Template Gallery (27)</span></strong>
       <button type="button" class="tbtn" id="btnCloseGal">✕</button>
     </div>
     <div style="display:flex;gap:5px;flex-wrap:wrap;" id="galCatBar">
-      <button type="button" class="tbtn active" data-gcat="all" data-i18n="gcat_all">All (26)</button>
+      <button type="button" class="tbtn active" data-gcat="all" data-i18n="gcat_all">All (27)</button>
       <button type="button" class="tbtn" data-gcat="viral" data-i18n="gcat_viral">Fidget &amp; Mechanical</button>
       <button type="button" class="tbtn" data-gcat="keychain" data-i18n="gcat_kc">Keychains &amp; Tags</button>
       <button type="button" class="tbtn" data-gcat="signs" data-i18n="gcat_signs">Signs &amp; QR</button>
@@ -4586,7 +4913,7 @@ const I18N = {
   en:{
     add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_hole:"Hole",el_nfc:"NFC / Mag",
     lbl_layers:"Layers",btn_3mf:"↓ Export Multicolor .3MF",btn_stl:"↓ Export .STL",base_btn:"Base",
-    undo:"Undo",redo:"Redo",snap:"Snap",front:"Front",projects:"Projects",gallery:"Gallery (26)",batch:"Batch (60)",
+    undo:"Undo",redo:"Redo",snap:"Snap",front:"Front",projects:"Projects",gallery:"Gallery (27)",batch:"Batch (60)",
     th_auto:"Auto",th_light:"Light",th_dark:"Dark",
     recipes_lbl:"1-Click Recipes:",rec_gear:"Spinning Gear Keychain",rec_flexi:"Flexi Name Keychain",rec_dual:"Dual Name Illusion",rec_flower:"Flower Name Keychain",rec_music:"Music / Wi-Fi Plaque",rec_cafe:"Cafe QR Stand",rec_light:"LED Lightbox",
     move_3d:"Move 3D",orbit_only:"Orbit Only",cam_34:"3/4 View",cam_top:"Top",cam_front:"Front",cam_bottom:"Bottom PEI",explode_z:"Explode Z:",refresh_3d:"Refresh 3D",spin_gears:"Spin Gears",flip_45:"Flip +/-45°",
@@ -4594,13 +4921,13 @@ const I18N = {
     hud_drag:"Click to select · Drag to move · Corner to resize · Top dot to rotate",
     base_settings:"3D Base Settings",custom_name:"Custom Name / Text",first_name:"First Name (Angle +45°)",second_name:"Second Name (Angle -45°)",
     song_title:"Song / Title",artist_sub:"Artist / Subtitle",plaque_mode:"Plaque Mode",wifi_ssid:"Wi-Fi Network (SSID)",wifi_pass:"Wi-Fi Password",wifi_sec:"Wi-Fi Security",qr_url:"QR Code URL / Song Link",
-    font_style:"Font Style",letter_col:"Letter Color",install_font:"+ Install .TTF / .OTF",saved_perm:"Saved permanently",
+    rec_font_kc:"Font Contour Keychain",exp_dir_lbl:"Save to folder",exp_dir_ph:"Optional export folder path",font_style:"Font Style",letter_col:"Letter Color",install_font:"+ Install .TTF / .OTF",saved_perm:"Saved permanently",
     teeth_gear:"Teeth / Gear",module_mm:"Module (mm)",hub_clr:"Hub Clearance (mm)",gear_col:"Gear Color",
     tile_w:"Tile W",tile_h:"Tile H",clearance:"Clearance",cell_size:"Cell Size (mm)",letter_h:"Letter Height",shape:"Shape",inner_col:"Inner Cushion Color",
     timeline_pos:"Timeline Position",center_btn:"Center Button",qr_pad_col:"QR Pad Color",player_acc:"Player Accent",
     swaps_lbl:"1-Nozzle Swaps (0.20mm):",base_shape:"Base Shape",sticker_out:"Sticker Outline",
     width:"Width",height:"Height",thick:"Thick",corner_r:"Corner R",bevel_mm:"Bevel (mm)",base_col:"Base Color",rim_h:"Rim H (mm)",border_rim:"Border Rim",drip_rim:"Drip Rim",
-    gal_title:"Orca Customizer Studio v4.1 · Template Gallery (26)",gcat_all:"All (26)",gcat_viral:"Fidget & Mechanical",gcat_kc:"Keychains & Tags",gcat_signs:"Signs & QR",gcat_boxes:"Lightboxes & Boxes",gcat_stamps:"Stamps & Cutters",
+    gal_title:"Orca Customizer Studio v4.3 · Template Gallery (27)",gcat_all:"All (27)",gcat_viral:"Fidget & Mechanical",gcat_kc:"Keychains & Tags",gcat_signs:"Signs & QR",gcat_boxes:"Lightboxes & Boxes",gcat_stamps:"Stamps & Cutters",
     batch_title:"Visual Batch Generator (Auto-Nest .3MF)",b_spacing:"Spacing (mm)",b_bedw:"Bed W (mm)",b_bedh:"Bed H (mm)",b_preview:"Live Bed Nest Preview",cancel:"Cancel",batch_go:"↓ Generate Batch .3MF",
     proj_title:"Portable Projects (.JSON & Gallery)",save_proj:"Save Project",exp_json:"↓ Export .JSON",imp_json:"↑ Import .JSON",
     wt_ok:"WATERTIGHT · 0 open",wt_err:"OPEN EDGES: ",prev_3d:"3D Preview",parts_w:"parts",open_w:"open edges",exp_done:"Export Complete!",ready_msg:"Ready · Drag any element freely on the canvas!"
@@ -4616,7 +4943,7 @@ const I18N = {
     hud_drag:"Clique para selecionar · Arraste para mover · Canto para redimensionar · Topo para girar",
     base_settings:"Configurações da Base 3D",custom_name:"Nome / Texto Personalizado",first_name:"Primeiro Nome (Ângulo +45°)",second_name:"Segundo Nome (Ângulo -45°)",
     song_title:"Música / Título",artist_sub:"Artista / Subtítulo",plaque_mode:"Modo da Placa",wifi_ssid:"Rede Wi-Fi (SSID)",wifi_pass:"Senha Wi-Fi",wifi_sec:"Segurança Wi-Fi",qr_url:"URL do QR Code / Link da Música",
-    font_style:"Estilo da Fonte",letter_col:"Cor da Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Salvo permanentemente",
+    rec_font_kc:"Chaveiro Contorno da Fonte",exp_dir_lbl:"Salvar na pasta",exp_dir_ph:"Pasta de exportação (opcional)",font_style:"Estilo da Fonte",letter_col:"Cor da Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Salvo permanentemente",
     teeth_gear:"Dentes / Engrenagem",module_mm:"Módulo (mm)",hub_clr:"Folga do Eixo (mm)",gear_col:"Cor da Engrenagem",
     tile_w:"Larg. Elo",tile_h:"Alt. Elo",clearance:"Folga",cell_size:"Célula (mm)",letter_h:"Altura Letra",shape:"Formato",inner_col:"Cor do Miolo",
     timeline_pos:"Posição da Barra",center_btn:"Botão Central",qr_pad_col:"Cor Fundo QR",player_acc:"Cor de Destaque",
@@ -4638,7 +4965,7 @@ const I18N = {
     hud_drag:"Clic para seleccionar · Arrastra para mover · Esquina para escalar · Punto superior para rotar",
     base_settings:"Ajustes de Base 3D",custom_name:"Nombre / Texto Personalizado",first_name:"Primer Nombre (Ángulo +45°)",second_name:"Segundo Nombre (Ángulo -45°)",
     song_title:"Canción / Título",artist_sub:"Artista / Subtítulo",plaque_mode:"Modo de Placa",wifi_ssid:"Red Wi-Fi (SSID)",wifi_pass:"Contraseña Wi-Fi",wifi_sec:"Seguridad Wi-Fi",qr_url:"URL del QR / Enlace",
-    font_style:"Estilo de Fuente",letter_col:"Color de Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Guardado permanentemente",
+    rec_font_kc:"Llavero Contorno de Fuente",exp_dir_lbl:"Guardar en carpeta",exp_dir_ph:"Carpeta de exportación (opcional)",font_style:"Estilo de Fuente",letter_col:"Color de Letra",install_font:"+ Instalar .TTF / .OTF",saved_perm:"Guardado permanentemente",
     teeth_gear:"Dientes / Engranaje",module_mm:"Módulo (mm)",hub_clr:"Holgura Eje (mm)",gear_col:"Color Engranaje",
     tile_w:"Ancho",tile_h:"Alto",clearance:"Holgura",cell_size:"Celda (mm)",letter_h:"Altura Letra",shape:"Forma",inner_col:"Color Interior",
     timeline_pos:"Posición Barra",center_btn:"Botón Central",qr_pad_col:"Color Fondo QR",player_acc:"Color Acento",
@@ -4660,7 +4987,7 @@ const I18N = {
     hud_drag:"Klicken zum Auswählen · Ziehen zum Bewegen · Ecke zum Skalieren · Oberer Punkt zum Drehen",
     base_settings:"3D-Basiseinstellungen",custom_name:"Name / Text",first_name:"Erster Name (+45°)",second_name:"Zweiter Name (-45°)",
     song_title:"Titel / Song",artist_sub:"Künstler / Untertitel",plaque_mode:"Plattenmodus",wifi_ssid:"WLAN-Name (SSID)",wifi_pass:"WLAN-Passwort",wifi_sec:"WLAN-Sicherheit",qr_url:"QR-Code-URL / Song-Link",
-    font_style:"Schriftart",letter_col:"Schriftfarbe",install_font:"+ .TTF / .OTF installieren",saved_perm:"Dauerhaft gespeichert",
+    rec_font_kc:"Schrift-Kontur Anhänger",exp_dir_lbl:"In Ordner speichern",exp_dir_ph:"Export-Ordnerpfad (optional)",font_style:"Schriftart",letter_col:"Schriftfarbe",install_font:"+ .TTF / .OTF installieren",saved_perm:"Dauerhaft gespeichert",
     teeth_gear:"Zähne / Rad",module_mm:"Modul (mm)",hub_clr:"Nabenspiel (mm)",gear_col:"Zahnradfarbe",
     tile_w:"Glied B",tile_h:"Glied H",clearance:"Spiel",cell_size:"Zelle (mm)",letter_h:"Buchstabenhöhe",shape:"Form",inner_col:"Innenfarbe",
     timeline_pos:"Fortschritt",center_btn:"Mitteltaste",qr_pad_col:"QR-Hintergrund",player_acc:"Akzentfarbe",
@@ -4682,7 +5009,7 @@ const I18N = {
     hud_drag:"Cliquez pour sélectionner · Glissez pour déplacer · Coin pour redimensionner · Point haut pour pivoter",
     base_settings:"Paramètres Base 3D",custom_name:"Nom / Texte Personnalisé",first_name:"Premier Nom (+45°)",second_name:"Second Nom (-45°)",
     song_title:"Titre / Chanson",artist_sub:"Artiste / Sous-titre",plaque_mode:"Mode Plaque",wifi_ssid:"Réseau Wi-Fi (SSID)",wifi_pass:"Mot de passe Wi-Fi",wifi_sec:"Sécurité Wi-Fi",qr_url:"URL du QR / Lien",
-    font_style:"Police",letter_col:"Couleur Lettre",install_font:"+ Installer .TTF / .OTF",saved_perm:"Enregistré définitivement",
+    rec_font_kc:"Porte-clés Contour Police",exp_dir_lbl:"Dossier export",exp_dir_ph:"Chemin dossier export (optionnel)",font_style:"Police",letter_col:"Couleur Lettre",install_font:"+ Installer .TTF / .OTF",saved_perm:"Enregistré définitivement",
     teeth_gear:"Dents / Roue",module_mm:"Module (mm)",hub_clr:"Jeu Moyeu (mm)",gear_col:"Couleur Engrenage",
     tile_w:"Larg. Maillon",tile_h:"Haut. Maillon",clearance:"Jeu",cell_size:"Cellule (mm)",letter_h:"Hauteur Lettre",shape:"Forme",inner_col:"Couleur Intérieure",
     timeline_pos:"Position Barre",center_btn:"Bouton Central",qr_pad_col:"Fond QR",player_acc:"Accent",
@@ -4704,7 +5031,7 @@ const I18N = {
     hud_drag:"点击选择 · 拖动移动 · 拖拽边角缩放 · 顶部圆点旋转",
     base_settings:"3D底座设置",custom_name:"自定义名称/文字",first_name:"第一个名字 (+45°)",second_name:"第二个名字 (-45°)",
     song_title:"歌曲/标题",artist_sub:"歌手/副标题",plaque_mode:"铭牌模式",wifi_ssid:"Wi-Fi 名称 (SSID)",wifi_pass:"Wi-Fi 密码",wifi_sec:"加密方式",qr_url:"二维码链接/歌曲链接",
-    font_style:"字体样式",letter_col:"文字颜色",install_font:"+ 安装 .TTF / .OTF",saved_perm:"永久保存",
+    rec_font_kc:"字体轮廓钥匙扣",exp_dir_lbl:"保存到文件夹",exp_dir_ph:"可选导出文件夹路径",font_style:"字体样式",letter_col:"文字颜色",install_font:"+ 安装 .TTF / .OTF",saved_perm:"永久保存",
     teeth_gear:"齿数/齿轮",module_mm:"模数 (mm)",hub_clr:"轴孔间隙 (mm)",gear_col:"齿轮颜色",
     tile_w:"节宽",tile_h:"节高",clearance:"间隙",cell_size:"单元尺寸 (mm)",letter_h:"字高",shape:"形状",inner_col:"内层颜色",
     timeline_pos:"进度条位置",center_btn:"中间按钮",qr_pad_col:"二维码底色",player_acc:"强调色",
@@ -4726,7 +5053,7 @@ const I18N = {
     hud_drag:"クリックで選択 · ドラッグで移動 · 角でサイズ変更 · 上部点で回転",
     base_settings:"3Dベース設定",custom_name:"カスタム名/テキスト",first_name:"1つ目の名前 (+45°)",second_name:"2つ目の名前 (-45°)",
     song_title:"曲名/タイトル",artist_sub:"アーティスト/サブタイトル",plaque_mode:"プレートモード",wifi_ssid:"Wi-Fi名 (SSID)",wifi_pass:"Wi-Fiパスワード",wifi_sec:"セキュリティ",qr_url:"QRコードURL",
-    font_style:"フォント",letter_col:"文字色",install_font:"+ .TTF/.OTF追加",saved_perm:"永続保存",
+    rec_font_kc:"フォント輪郭キーホルダー",exp_dir_lbl:"フォルダ保存",exp_dir_ph:"出力フォルダパス(任意)",font_style:"フォント",letter_col:"文字色",install_font:"+ .TTF/.OTF追加",saved_perm:"永続保存",
     teeth_gear:"歯数/ギア",module_mm:"モジュール (mm)",hub_clr:"軸クリアランス (mm)",gear_col:"ギア色",
     tile_w:"コマ幅",tile_h:"コマ高",clearance:"隙間",cell_size:"セル (mm)",letter_h:"文字高さ",shape:"形状",inner_col:"内側色",
     timeline_pos:"再生位置",center_btn:"中央ボタン",qr_pad_col:"QR背景色",player_acc:"アクセント色",
@@ -4738,6 +5065,8 @@ const I18N = {
     wt_ok:"水密OK · 0開放",wt_err:"開放エッジ: ",prev_3d:"3Dプレビュー",parts_w:"パーツ",open_w:"開放エッジ",exp_done:"出力完了！",ready_msg:"準備完了 · 要素を自由にドラッグできます"
   }
 };
+const _EXTRA_I18N = {"en": {"mode_lbl": "Mode", "mode_raise": "Raise", "mode_flush": "Flush AMS", "mode_cut": "Cut / Hole", "depth_h": "Depth/H", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "W (mm)", "h_mm": "H (mm)", "btn_dup": "Duplicate", "btn_del": "Delete", "base_back": "Base ↗", "txt_multi": "Text (multi-line supported)", "font_lbl": "Font", "bold_lbl": "Bold", "italic_lbl": "Italic", "up_font": "Upload .TTF / .OTF", "builtin_cust": "Built-in or Custom", "reset_lbl": "Reset", "outer_d": "Outer Ø (mm)", "hole_d": "Hole Ø (mm)", "auto_dock_lbl": "Auto-Dock to Edge", "through_hole": "Through-Hole", "depth_mm": "Depth (mm)", "rim_d": "Eyelet Rim Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Custom Ø (mm)", "sealed_cav": "Sealed Cavity (Pause-to-Insert)", "qr_label": "QR URL / Text / Wi-Fi", "wifi_fmt": "Insert Wi-Fi QR Format", "icon_lbl": "Icon", "up_custom_ic": "Upload Custom PNG/SVG", "up_img": "Upload / Replace Image", "cols_range": "Colors (2-20)", "bg_tol": "BG Tol", "auto_rembg": "Auto-remove Background", "relief_ext": "Relief Extraction", "print_mode": "Print Mode", "pm_raised": "Raised Relief (Classic Top)", "pm_facedown": "Face-Down AMS (Glass PEI Top)", "pm_recessed": "Recessed / Engraved", "pm_snap": "Snap-Fit Inlays (No AMS!)", "acc_lbl": "3D Accessory", "acc_none": "None", "acc_stand": "Angled Display Stand Foot", "acc_cradle": "Business Card Cradle", "acc_clip": "Bookmark Page Clip", "acc_coaster": "Coaster Holder", "contour_margin": "Contour Margin", "wall_mm": "Wall (mm)", "draw_free": "Draw Freeform Base", "thru_cut": "Through-Hole (when Cut)", "geom_lbl": "Geometry", "one_color": "1-Color", "gallery": "Gallery (27)", "gal_title": "Orca Customizer Studio v4.3 · Template Gallery (27)", "gcat_all": "All (27)"}, "pt": {"mode_lbl": "Modo", "mode_raise": "Relevo", "mode_flush": "Embutido AMS", "mode_cut": "Corte / Furo", "depth_h": "Alt./Prof.", "color_lbl": "Cor", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "A (mm)", "btn_dup": "Duplicar", "btn_del": "Excluir", "base_back": "Base ↗", "txt_multi": "Texto (suporta várias linhas)", "font_lbl": "Fonte", "bold_lbl": "Negrito", "italic_lbl": "Itálico", "up_font": "Enviar .TTF / .OTF", "builtin_cust": "Nativa ou do Sistema", "reset_lbl": "Resetar", "outer_d": "Ø Externo (mm)", "hole_d": "Ø Furo (mm)", "auto_dock_lbl": "Encaixar na Borda", "through_hole": "Furo Passante", "depth_mm": "Profundidade (mm)", "rim_d": "Ø Borda do Ilhós", "nfc_preset": "Preset NFC / Ímã", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidade Selada (Pausa)", "qr_label": "URL / Texto / Wi-Fi do QR", "wifi_fmt": "Inserir Formato Wi-Fi QR", "icon_lbl": "Ícone", "up_custom_ic": "Enviar PNG/SVG Próprio", "up_img": "Enviar / Trocar Imagem", "cols_range": "Cores (2-20)", "bg_tol": "Tol. Fundo", "auto_rembg": "Remover Fundo Auto", "relief_ext": "Extração de Relevo", "print_mode": "Modo de Impressão", "pm_raised": "Relevo Alto (Topo Clássico)", "pm_facedown": "Face p/ Baixo AMS (Mesa PEI)", "pm_recessed": "Baixo Relevo / Gravado", "pm_snap": "Encaixe Snap-Fit (Sem AMS!)", "acc_lbl": "Acessório 3D", "acc_none": "Nenhum", "acc_stand": "Base Inclinada de Mesa", "acc_cradle": "Porta-Cartão de Visita", "acc_clip": "Clipe Marca-Página", "acc_coaster": "Suporte Porta-Copos", "contour_margin": "Margem Contorno", "wall_mm": "Parede (mm)", "draw_free": "Desenhar Base Livre", "thru_cut": "Furo Passante (no Corte)", "geom_lbl": "Geometria", "one_color": "1 Cor", "gallery": "Galeria (27)", "gal_title": "Orca Customizer Studio v4.3 · Galeria de Modelos (27)", "gcat_all": "Todos (27)"}, "es": {"mode_lbl": "Modo", "mode_raise": "Relieve", "mode_flush": "Al Ras AMS", "mode_cut": "Corte / Agujero", "depth_h": "Prof./Alt.", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "An (mm)", "h_mm": "Al (mm)", "btn_dup": "Duplicar", "btn_del": "Eliminar", "base_back": "Base ↗", "txt_multi": "Texto (varias líneas)", "font_lbl": "Fuente", "bold_lbl": "Negrita", "italic_lbl": "Cursiva", "up_font": "Subir .TTF / .OTF", "builtin_cust": "Integrada o Propia", "reset_lbl": "Restablecer", "outer_d": "Ø Exterior (mm)", "hole_d": "Ø Agujero (mm)", "auto_dock_lbl": "Ajustar al Borde", "through_hole": "Agujero Pasante", "depth_mm": "Profundidad (mm)", "rim_d": "Ø Borde Ojal", "nfc_preset": "Preset NFC / Imán", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidad Sellada (Pausa)", "qr_label": "URL / Texto / Wi-Fi QR", "wifi_fmt": "Insertar Formato Wi-Fi QR", "icon_lbl": "Icono", "up_custom_ic": "Subir PNG/SVG Propio", "up_img": "Subir / Cambiar Imagen", "cols_range": "Colores (2-20)", "bg_tol": "Tol. Fondo", "auto_rembg": "Quitar Fondo Auto", "relief_ext": "Extracción de Relieve", "print_mode": "Modo de Impresión", "pm_raised": "Relieve Alto (Clásico)", "pm_facedown": "Boca Abajo AMS (PEI)", "pm_recessed": "Grabado / Hundido", "pm_snap": "Encaje Snap-Fit (Sin AMS)", "acc_lbl": "Accesorio 3D", "acc_none": "Ninguno", "acc_stand": "Soporte Inclinado", "acc_cradle": "Tarjetero", "acc_clip": "Clip Marcapáginas", "acc_coaster": "Soporte Posavasos", "contour_margin": "Margen Contorno", "wall_mm": "Pared (mm)", "draw_free": "Dibujar Base Libre", "thru_cut": "Pasante (al Cortar)", "geom_lbl": "Geometría", "one_color": "1 Color", "gallery": "Galería (27)", "gal_title": "Orca Customizer Studio v4.3 · Galería (27)", "gcat_all": "Todos (27)"}, "de": {"mode_lbl": "Modus", "mode_raise": "Erhaben", "mode_flush": "Bündig AMS", "mode_cut": "Schnitt / Loch", "depth_h": "Tiefe/H", "color_lbl": "Farbe", "rot_lbl": "Rot °", "w_mm": "B (mm)", "h_mm": "H (mm)", "btn_dup": "Duplizieren", "btn_del": "Löschen", "base_back": "Basis ↗", "txt_multi": "Text (mehrzeilig)", "font_lbl": "Schriftart", "bold_lbl": "Fett", "italic_lbl": "Kursiv", "up_font": ".TTF / .OTF laden", "builtin_cust": "Integriert / System", "reset_lbl": "Zurücksetzen", "outer_d": "Außen-Ø (mm)", "hole_d": "Loch-Ø (mm)", "auto_dock_lbl": "Am Rand andocken", "through_hole": "Durchgangsloch", "depth_mm": "Tiefe (mm)", "rim_d": "Ösenrand-Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Ø (mm)", "sealed_cav": "Geschlossener Hohlraum", "qr_label": "QR URL / Text / WLAN", "wifi_fmt": "WLAN-QR-Format einfügen", "icon_lbl": "Symbol", "up_custom_ic": "Eigenes PNG/SVG laden", "up_img": "Bild laden / ersetzen", "cols_range": "Farben (2-20)", "bg_tol": "BG-Tol.", "auto_rembg": "Hintergrund entfernen", "relief_ext": "Relief-Extraktion", "print_mode": "Druckmodus", "pm_raised": "Erhabenes Relief", "pm_facedown": "Face-Down AMS (PEI)", "pm_recessed": "Vertieft / Graviert", "pm_snap": "Snap-Fit Inlays (Ohne AMS)", "acc_lbl": "3D-Zubehör", "acc_none": "Keines", "acc_stand": "Aufsteller-Fuß", "acc_cradle": "Visitenkartenhalter", "acc_clip": "Lesezeichen-Clip", "acc_coaster": "Untersetzer-Halter", "contour_margin": "Konturrand", "wall_mm": "Wand (mm)", "draw_free": "Freiform zeichnen", "thru_cut": "Durchgangsloch (Schnitt)", "geom_lbl": "Geometrie", "one_color": "1-Farbig", "gallery": "Galerie (27)", "gal_title": "Orca Customizer Studio v4.3 · Vorlagen (27)", "gcat_all": "Alle (27)"}, "fr": {"mode_lbl": "Mode", "mode_raise": "Relief", "mode_flush": "Affleurant AMS", "mode_cut": "Coupe / Trou", "depth_h": "Prof./H", "color_lbl": "Couleur", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "H (mm)", "btn_dup": "Dupliquer", "btn_del": "Supprimer", "base_back": "Base ↗", "txt_multi": "Texte (multiligne)", "font_lbl": "Police", "bold_lbl": "Gras", "italic_lbl": "Italique", "up_font": "Importer .TTF / .OTF", "builtin_cust": "Intégrée ou Système", "reset_lbl": "Réinitialiser", "outer_d": "Ø Ext. (mm)", "hole_d": "Ø Trou (mm)", "auto_dock_lbl": "Ancrer au Bord", "through_hole": "Trou Traversant", "depth_mm": "Profondeur (mm)", "rim_d": "Ø Bord Œillet", "nfc_preset": "Preset NFC / Aimant", "custom_d": "Ø Perso (mm)", "sealed_cav": "Cavité Scellée (Pause)", "qr_label": "URL / Texte / Wi-Fi QR", "wifi_fmt": "Insérer Format Wi-Fi QR", "icon_lbl": "Icône", "up_custom_ic": "Importer PNG/SVG", "up_img": "Importer / Remplacer Image", "cols_range": "Couleurs (2-20)", "bg_tol": "Tol. Fond", "auto_rembg": "Suppr. Fond Auto", "relief_ext": "Extraction Relief", "print_mode": "Mode d'Impression", "pm_raised": "Relief Haut (Classique)", "pm_facedown": "Face Basse AMS (PEI)", "pm_recessed": "Gravé / Creusé", "pm_snap": "Incrustation Snap-Fit (Sans AMS)", "acc_lbl": "Accessoire 3D", "acc_none": "Aucun", "acc_stand": "Pied Présentoir", "acc_cradle": "Porte-Cartes", "acc_clip": "Clip Marque-Page", "acc_coaster": "Support Dessous de Verre", "contour_margin": "Marge Contour", "wall_mm": "Paroi (mm)", "draw_free": "Dessiner Base Libre", "thru_cut": "Traversant (Coupe)", "geom_lbl": "Géométrie", "one_color": "1 Couleur", "gallery": "Galerie (27)", "gal_title": "Orca Customizer Studio v4.3 · Galerie (27)", "gcat_all": "Tous (27)"}, "zh": {"mode_lbl": "模式", "mode_raise": "凸起", "mode_flush": "齐平 AMS", "mode_cut": "镂空/打孔", "depth_h": "深度/高", "color_lbl": "颜色", "rot_lbl": "旋转 °", "w_mm": "宽 (mm)", "h_mm": "高 (mm)", "btn_dup": "复制", "btn_del": "删除", "base_back": "底座 ↗", "txt_multi": "文本 (支持多行)", "font_lbl": "字体", "bold_lbl": "加粗", "italic_lbl": "斜体", "up_font": "上传 .TTF / .OTF", "builtin_cust": "内置或系统字体", "reset_lbl": "重置", "outer_d": "外径 Ø (mm)", "hole_d": "孔径 Ø (mm)", "auto_dock_lbl": "自动贴边", "through_hole": "通孔", "depth_mm": "深度 (mm)", "rim_d": "孔圈外径", "nfc_preset": "NFC / 磁铁预设", "custom_d": "自定义 Ø (mm)", "sealed_cav": "封闭内腔 (暂停放入)", "qr_label": "二维码 URL / 文本 / Wi-Fi", "wifi_fmt": "插入 Wi-Fi 二维码格式", "icon_lbl": "图标", "up_custom_ic": "上传自定义 PNG/SVG", "up_img": "上传 / 替换图片", "cols_range": "颜色数 (2-20)", "bg_tol": "背景容差", "auto_rembg": "自动去背景", "relief_ext": "浮雕提取", "print_mode": "打印模式", "pm_raised": "顶部凸起 (经典)", "pm_facedown": "朝下多色 AMS (PEI 光面)", "pm_recessed": "凹陷 / 雕刻", "pm_snap": "卡扣拼色 (无需 AMS)", "acc_lbl": "3D 配件", "acc_none": "无", "acc_stand": "桌面斜支架", "acc_cradle": "名片架", "acc_clip": "书签夹", "acc_coaster": "杯垫收纳座", "contour_margin": "轮廓边距", "wall_mm": "壁厚 (mm)", "draw_free": "手绘自由底座", "thru_cut": "切割时打通孔", "geom_lbl": "几何", "one_color": "单色", "gallery": "模板库 (27)", "gal_title": "Orca Customizer Studio v4.3 · 模板库 (27)", "gcat_all": "全部 (27)"}, "ja": {"mode_lbl": "モード", "mode_raise": "浮き出し", "mode_flush": "面一 AMS", "mode_cut": "カット/穴", "depth_h": "深さ/高", "color_lbl": "色", "rot_lbl": "回転 °", "w_mm": "幅 (mm)", "h_mm": "高 (mm)", "btn_dup": "複製", "btn_del": "削除", "base_back": "ベース ↗", "txt_multi": "テキスト (複数行可)", "font_lbl": "フォント", "bold_lbl": "太字", "italic_lbl": "斜体", "up_font": ".TTF / .OTF 読込", "builtin_cust": "内蔵・システム", "reset_lbl": "リセット", "outer_d": "外径 Ø (mm)", "hole_d": "穴径 Ø (mm)", "auto_dock_lbl": "端に自動吸着", "through_hole": "貫通穴", "depth_mm": "深さ (mm)", "rim_d": "ハトメ外径", "nfc_preset": "NFC / 磁石プリセット", "custom_d": "カスタム Ø (mm)", "sealed_cav": "密閉空洞 (一時停止挿入)", "qr_label": "QR URL / テキスト / Wi-Fi", "wifi_fmt": "Wi-Fi QR形式を挿入", "icon_lbl": "アイコン", "up_custom_ic": "PNG/SVG を読込", "up_img": "画像を読込 / 変更", "cols_range": "色数 (2-20)", "bg_tol": "背景許容", "auto_rembg": "背景を自動削除", "relief_ext": "レリーフ抽出", "print_mode": "造形モード", "pm_raised": "浮き出し (標準)", "pm_facedown": "フェイスダウン AMS (PEI)", "pm_recessed": "凹み / 彫刻", "pm_snap": "スナップインレイ (AMS不要)", "acc_lbl": "3Dアクセサリ", "acc_none": "なし", "acc_stand": "傾斜スタンド", "acc_cradle": "名刺スタンド", "acc_clip": "しおりクリップ", "acc_coaster": "コースター立て", "contour_margin": "輪郭余白", "wall_mm": "壁厚 (mm)", "draw_free": "自由形状を描く", "thru_cut": "カット時は貫通穴", "geom_lbl": "形状", "one_color": "単色", "gallery": "ギャラリー (27)", "gal_title": "Orca Customizer Studio v4.3 · テンプレート (27)", "gcat_all": "すべて (27)"}};
+Object.keys(_EXTRA_I18N).forEach(k => { if (I18N[k]) Object.assign(I18N[k], _EXTRA_I18N[k]); });
 let _curLang = "en";
 function tr(k){ const d = I18N[_curLang] || I18N.en; return d[k] !== undefined ? d[k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
 const ICON_GLYPHS = {
@@ -4778,10 +5107,20 @@ function schedule3DRebuild(ms){ clearTimeout(_live3dTimer); _live3dTimer = setTi
 let preview3dData = null;
 let cam3d = {yaw: -0.28, pitch: 0.92, zoom: 1.0, explode: 0.0};
 let customFonts = {}; // font_id -> {name, cssFamily}
+let systemFontsList = []; // [{id, name}]
+let loadedSystemFonts = {}; // fid -> {name, cssFamily}
 let pendingFontTargetId = null;
 
 function makeTemplate(key){
   const t = {
+    kc_font_contour: {
+      title:"font_contour_keychain",
+      base:{builder:"plaque",shape:"auto_contour",contour_margin:3.6,w:84,h:30,t:3.2,corner_r:8,border_rim:false,rim_h:1.0,print_mode:"raised",color:"#0F172A",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"loop",x:-42,y:0,w:10.4,h:10.4,rot:0,z_h:3.2,color:"#0F172A",mode:"raise",od:10.4,id_mm:4.8,auto_dock:true},
+        {id:mkId(),type:"text",x:0,y:0,w:68,h:18,rot:0,z_h:1.4,color:"#38BDF8",mode:"raise",text:"Henrique",font:"script",bold:true,italic:false},
+      ]
+    },
     keychain: {
       title:"keychain_tag",
       base:{builder:"plaque",shape:"pill",w:72,h:30,t:3.2,corner_r:14,border_rim:false,rim_h:1.0,print_mode:"face_down",color:"#0F172A",accessory:"none"},
@@ -5390,18 +5729,18 @@ function renderInspector(){
 
     const extraNumHtml = (isEnclosure || b.shape === "auto_contour") ? `
       <div class="g2">
-        ${isEnclosure ? `<div class="fld"><label>Depth (mm)</label><input type="number" id="b_depth" min="14" max="120" value="${b.box_depth || 28}"></div>` : ""}
-        ${(bld === "box_case" || bld === "cafe_caddy") ? `<div class="fld"><label>Wall (mm)</label><input type="number" id="b_wall" min="1.6" max="5" step="0.2" value="${b.wall_t || 2.4}"></div>` : ""}
-        ${b.shape === "auto_contour" ? `<div class="fld"><label>Contour Margin</label><input type="number" id="b_cmarg" min="1.5" max="14" step="0.5" value="${b.contour_margin || 4}"></div>` : ""}
+        ${isEnclosure ? `<div class="fld"><label>${tr("depth_mm")}</label><input type="number" id="b_depth" min="14" max="120" value="${b.box_depth || 28}"></div>` : ""}
+        ${(bld === "box_case" || bld === "cafe_caddy") ? `<div class="fld"><label>${tr("wall_mm")}</label><input type="number" id="b_wall" min="1.6" max="5" step="0.2" value="${b.wall_t || 2.4}"></div>` : ""}
+        ${b.shape === "auto_contour" ? `<div class="fld"><label>${tr("contour_margin")}</label><input type="number" id="b_cmarg" min="1.5" max="14" step="0.5" value="${b.contour_margin || 4}"></div>` : ""}
       </div>` : "";
 
     const printModeHtml = (!isCake && !isTwoPart && bld === "plaque") ? `
-      <div class="fld"><label>Print Mode</label>
+      <div class="fld"><label>${tr("print_mode")}</label>
         <select id="b_pm">
-          <option value="raised">Raised Relief (Classic Top)</option>
-          <option value="face_down">Face-Down AMS (Glass PEI Top)</option>
-          <option value="recessed">Recessed / Engraved</option>
-          <option value="snap_fit">Snap-Fit Inlays (No AMS!)</option>
+          <option value="raised">${tr("pm_raised")}</option>
+          <option value="face_down">${tr("pm_facedown")}</option>
+          <option value="recessed">${tr("pm_recessed")}</option>
+          <option value="snap_fit">${tr("pm_snap")}</option>
         </select>
       </div>` : "";
 
@@ -5418,14 +5757,14 @@ function renderInspector(){
           <option value="none">Single Coaster Only</option>
           <option value="coaster_stacker">+ 4-Coaster Stacker Holder</option>
     ` : `
-          <option value="none">None</option>
-          <option value="stand">Angled Display Stand Foot</option>
-          <option value="card_cradle">Business Card Cradle</option>
-          <option value="bookmark_clip">Bookmark Page Clip</option>
+          <option value="none">${tr("acc_none")}</option>
+          <option value="stand">${tr("acc_stand")}</option>
+          <option value="card_cradle">${tr("acc_cradle")}</option>
+          <option value="bookmark_clip">${tr("acc_clip")}</option>
     `;
 
     const accHtml = (!isCake && !isTwoPart && !isKeychainTpl && !isWallArt && bld === "plaque") ? `
-      <div class="fld"><label>${isCoaster ? "Coaster Holder" : (isBookmark ? "Page Clip" : (isCardHolder ? "Card Tray" : (isStandSign ? "Display Stand" : "3D Accessory")))}</label>
+      <div class="fld"><label>${isCoaster ? tr("acc_coaster") : (isBookmark ? tr("acc_clip") : (isCardHolder ? tr("acc_cradle") : (isStandSign ? tr("acc_stand") : tr("acc_lbl"))))}</label>
         <select id="b_acc">${accOpts}</select>
       </div>` : "";
 
@@ -5455,7 +5794,7 @@ function renderInspector(){
           <div class="fld"><label>${tr("wifi_sec")}</label><select id="bWifiSec"><option value="WPA" ${(b.wifi_sec||"WPA")==="WPA"?"selected":""}>WPA / WPA2 / WPA3</option><option value="WEP" ${b.wifi_sec==="WEP"?"selected":""}>WEP</option><option value="nopass" ${b.wifi_sec==="nopass"?"selected":""}>Open (No Password)</option></select></div>
         ` : (bld === "music_plaque" && ql ? `<div class="fld"><label>${tr("qr_url")}</label><input type="text" id="v4QrTxt" value="${(ql.qr_text||'').replace(/"/g,'&quot;')}"></div>` : "")}
         ${tl ? `<div class="g2">
-          <div class="fld"><label>${tr("font_style")}</label><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
+          <div class="fld"><label>${tr("font_style")}</label><input type="text" id="v4FontQ" placeholder="${tr("font_search_ph")}" style="margin-bottom:3px;font-size:11px;padding:3px 6px;"><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
           <div class="fld"><label>${tr("letter_col")}</label><input type="color" id="v4LetCol" value="${tl.color||'#FFFFFF'}"></div>
         </div>
         <div class="g2" style="align-items:center;">
@@ -5517,7 +5856,7 @@ function renderInspector(){
       <div class="g3">
         <div class="fld"><label>${tr("corner_r")}</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
         <div class="fld"><label>${tr("bevel_mm")}</label><input type="number" id="b_bevel" min="0" max="1.5" step="0.1" value="${b.bevel_mm || 0}"></div>
-        ${isMono ? `<div class="fld"><label>Geometry</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">1-Color</div></div>` : `<div class="fld"><label>${tr("base_col")}</label><input type="color" id="b_col" value="${b.color}"></div>`}
+        ${isMono ? `<div class="fld"><label>${tr("geom_lbl")}</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">${tr("one_color")}</div></div>` : `<div class="fld"><label>${tr("base_col")}</label><input type="color" id="b_col" value="${b.color}"></div>`}
       </div>
       ${printModeHtml}
       ${accHtml}
@@ -5646,6 +5985,7 @@ function renderInspector(){
       _elQR.onchange = () => { pushUndo(); applyQR(); scheduleLive3D(60); };
     }
     const _elFS = box.querySelector("#v4FontSel");
+    if (_elFS) _bindFontFilter(box.querySelector("#v4FontQ"), _elFS, '<option value="impact">Chunky Bold</option><option value="sans">Modern Sans</option><option value="serif">Slab Serif</option><option value="script">Script / Cursive</option><option value="mono">Tech / Mono</option>', (scene.layers||[]).find(x=>!x.hidden&&x.type==="text")?.font_id);
     if (_elFS && _tl) {
       _elFS.onchange = () => {
         pushUndo();
@@ -5653,11 +5993,16 @@ function renderInspector(){
         if (v.startsWith("custom:")) {
           const fid = v.slice(7);
           _tl.font_id = fid; if (_tl2) _tl2.font_id = fid;
+          refreshAll();
+        } else if (v.startsWith("sys:")) {
+          const fid = v.slice(4);
+          _tl.font_id = fid; if (_tl2) _tl2.font_id = fid;
+          loadSystemFontIfNeeded(fid);
         } else {
           delete _tl.font_id; _tl.font = v;
           if (_tl2) { delete _tl2.font_id; _tl2.font = v; }
+          refreshAll();
         }
-        refreshAll();
       };
     }
     const _btnV4UF = box.querySelector("#btnV4UpFont");
@@ -5721,48 +6066,49 @@ function renderInspector(){
   let extra = "";
   if (l.type === "text") {
     extra = `
-      <div class="fld"><label>Text (multi-line supported)</label><textarea id="e_txt" rows="2"></textarea></div>
+      <div class="fld"><label>${tr("txt_multi")}</label><textarea id="e_txt" rows="2"></textarea></div>
       <div class="g2">
-        <div class="fld"><label>Font</label>
+        <div class="fld"><label>${tr("font_lbl")}</label>
+          <input type="text" id="e_font_q" placeholder="${tr("font_search_ph")}" style="margin-bottom:3px;font-size:11px;padding:3px 6px;">
           <select id="e_font"><option value="sans">Bold Sans</option><option value="impact">Impact Display</option><option value="serif">Classic Serif</option><option value="mono">Tech Mono</option><option value="script">Brush Script</option>${_customFontOptgroup(l.font_id)}</select>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px;justify-content:center;padding-top:10px;">
-          <label class="chk"><input type="checkbox" id="e_bold" ${l.bold !== false ? "checked" : ""}> Bold</label>
-          <label class="chk"><input type="checkbox" id="e_ital" ${l.italic ? "checked" : ""}> Italic</label>
+          <label class="chk"><input type="checkbox" id="e_bold" ${l.bold !== false ? "checked" : ""}> ${tr("bold_lbl")}</label>
+          <label class="chk"><input type="checkbox" id="e_ital" ${l.italic ? "checked" : ""}> ${tr("italic_lbl")}</label>
         </div>
       </div>
       <div class="g2" style="align-items:center;">
-        <button type="button" class="tbtn" id="btnUpFont" style="justify-content:center;">🔤 Upload .TTF / .OTF</button>
-        ${l.font_id && customFonts[l.font_id] ? `<button type="button" class="tbtn danger" id="btnClrFont" style="justify-content:center;">Reset (${customFonts[l.font_id].name.slice(0,12)})</button>` : `<span style="font-size:10px;color:#64748b;">Built-in or Custom</span>`}
+        <button type="button" class="tbtn" id="btnUpFont" style="justify-content:center;">🔤 ${tr("up_font")}</button>
+        ${l.font_id && customFonts[l.font_id] ? `<button type="button" class="tbtn danger" id="btnClrFont" style="justify-content:center;">${tr("reset_lbl")} (${customFonts[l.font_id].name.slice(0,12)})</button>` : `<span style="font-size:10px;color:#64748b;">${tr("builtin_cust")}</span>`}
       </div>`;
   } else if (l.type === "qr") {
     extra = `
-      <div class="fld"><label>QR URL / Text / Wi-Fi</label><textarea id="e_qr" rows="2"></textarea></div>
-      <button type="button" class="tbtn" id="btnWifiHelp" style="width:100%;justify-content:center;">📶 Insert Wi-Fi QR Format</button>`;
+      <div class="fld"><label>${tr("qr_label")}</label><textarea id="e_qr" rows="2"></textarea></div>
+      <button type="button" class="tbtn" id="btnWifiHelp" style="width:100%;justify-content:center;">📶 ${tr("wifi_fmt")}</button>`;
   } else if (l.type === "icon") {
     extra = `
-      <div class="fld"><label>Icon</label>
+      <div class="fld"><label>${tr("icon_lbl")}</label>
         <select id="e_ic">
           ${Object.keys(ICON_GLYPHS).map(k => `<option value="${k}">${ICON_GLYPHS[k]} ${k}</option>`).join("")}
           <option value="custom">Custom Uploaded</option>
         </select>
       </div>
-      <button type="button" class="tbtn" id="btnUpCustIc" style="width:100%;justify-content:center;">📤 Upload Custom PNG/SVG</button>`;
+      <button type="button" class="tbtn" id="btnUpCustIc" style="width:100%;justify-content:center;">📤 ${tr("up_custom_ic")}</button>`;
   } else if (l.type === "shape") {
     extra = `
       <div class="fld"><label>${tr("shape")}</label>
         <select id="e_sh"><option value="rounded_rect">Rounded Rect</option><option value="circle">Circle / Hole</option><option value="star">Star</option><option value="heart">Heart</option><option value="hexagon">Hexagon</option><option value="frame">Border Frame</option><option value="player_bar">Music Player Bar</option></select>
       </div>
-      <label class="chk"><input type="checkbox" id="e_thru" ${l.through !== false ? "checked" : ""}> Through-Hole (when Cut)</label>`;
+      <label class="chk"><input type="checkbox" id="e_thru" ${l.through !== false ? "checked" : ""}> ${tr("thru_cut")}</label>`;
   } else if (l.type === "image") {
     extra = `
-      <button type="button" class="tbtn pri" id="btnUpLayerImg" style="width:100%;justify-content:center;">📤 Upload / Replace Image</button>
+      <button type="button" class="tbtn pri" id="btnUpLayerImg" style="width:100%;justify-content:center;">📤 ${tr("up_img")}</button>
       <div class="g2">
-        <div class="fld"><label>Colors (2-20)</label><input type="number" id="e_ic_cols" min="2" max="20" value="${l.img_colors || 4}"></div>
-        <div class="fld"><label>BG Tol</label><input type="number" id="e_ic_bgt" min="4" max="80" value="${l.img_bgtol || 16}"></div>
+        <div class="fld"><label>${tr("cols_range")}</label><input type="number" id="e_ic_cols" min="2" max="20" value="${l.img_colors || 4}"></div>
+        <div class="fld"><label>${tr("bg_tol")}</label><input type="number" id="e_ic_bgt" min="4" max="80" value="${l.img_bgtol || 16}"></div>
       </div>
-      <label class="chk"><input type="checkbox" id="e_ic_rem" ${l.img_rembg !== false ? "checked" : ""}> Auto-remove Background</label>
-      ${isMonoKit() ? `<div class="fld"><label>Relief Extraction</label>
+      <label class="chk"><input type="checkbox" id="e_ic_rem" ${l.img_rembg !== false ? "checked" : ""}> ${tr("auto_rembg")}</label>
+      ${isMonoKit() ? `<div class="fld"><label>${tr("relief_ext")}</label>
         <select id="e_rmode">
           <option value="dark">Auto Smart (Badges &amp; Color Logos)</option>
           <option value="silhouette">Full Silhouette (Keep White Too)</option>
@@ -5772,28 +6118,29 @@ function renderInspector(){
   } else if (l.type === "loop") {
     extra = `
       <div class="g2">
-        <div class="fld"><label>Outer Ø (mm)</label><input type="number" id="e_od" min="6" max="20" step="0.4" value="${l.od || 10.4}"></div>
-        <div class="fld"><label>Hole Ø (mm)</label><input type="number" id="e_id" min="2" max="14" step="0.2" value="${l.id_mm || 4.8}"></div>
-      </div>`;
+        <div class="fld"><label>${tr("outer_d")}</label><input type="number" id="e_od" min="6" max="20" step="0.4" value="${l.od || 10.4}"></div>
+        <div class="fld"><label>${tr("hole_d")}</label><input type="number" id="e_id" min="2" max="14" step="0.2" value="${l.id_mm || 4.8}"></div>
+      </div>
+      <label class="chk" style="margin-top:2px;"><input type="checkbox" id="e_adock" ${l.auto_dock ? "checked" : ""}> ${tr("auto_dock_lbl")}</label>`;
   } else if (l.type === "hole") {
     const rH = Math.max(l.diam || 5, l.rim_od || 0) * 0.5;
     const warnH = (Math.abs(l.x) + rH > scene.base.w * 0.5 - 1.8) || (Math.abs(l.y) + rH > scene.base.h * 0.5 - 1.8);
     extra = `
       ${warnH ? `<div class="warn-box">⚠️ Edge clearance &lt; 1.8 mm! Move inward to avoid weak wall.</div>` : ""}
       <div class="g2">
-        <div class="fld"><label>Hole Ø (mm)</label><input type="number" id="e_hdiam" min="1.5" max="40" step="0.5" value="${l.diam || 5.0}"></div>
-        <div class="fld"><label>Eyelet Rim Ø</label><input type="number" id="e_hrim" min="0" max="50" step="0.5" value="${l.rim_od || 0}"></div>
+        <div class="fld"><label>${tr("hole_d")}</label><input type="number" id="e_hdiam" min="1.5" max="40" step="0.5" value="${l.diam || 5.0}"></div>
+        <div class="fld"><label>${tr("rim_d")}</label><input type="number" id="e_hrim" min="0" max="50" step="0.5" value="${l.rim_od || 0}"></div>
       </div>
       <div class="g2" style="align-items:center;">
-        <label class="chk"><input type="checkbox" id="e_hthru" ${l.through !== false ? "checked" : ""}> Through-Hole</label>
-        ${l.through === false ? `<div class="fld"><label>Depth (mm)</label><input type="number" id="e_hdep" min="0.6" max="15" step="0.2" value="${l.depth || 2.0}"></div>` : ""}
+        <label class="chk"><input type="checkbox" id="e_hthru" ${l.through !== false ? "checked" : ""}> ${tr("through_hole")}</label>
+        ${l.through === false ? `<div class="fld"><label>${tr("depth_mm")}</label><input type="number" id="e_hdep" min="0.6" max="15" step="0.2" value="${l.depth || 2.0}"></div>` : ""}
       </div>`;
   } else if (l.type === "nfc") {
     const dCur = l.custom_diam || NFC_DIAMS[l.preset || "nfc_25_recess"] || 25.6;
     const warnN = (Math.abs(l.x) + dCur * 0.5 > scene.base.w * 0.5 - 1.8) || (Math.abs(l.y) + dCur * 0.5 > scene.base.h * 0.5 - 1.8);
     extra = `
       ${warnN ? `<div class="warn-box">⚠️ Pocket &lt; 1.8 mm from base border!</div>` : ""}
-      <div class="fld"><label>NFC / Magnet Preset</label>
+      <div class="fld"><label>${tr("nfc_preset")}</label>
         <select id="e_nfc">
           <option value="nfc_25_recess">NFC 25mm Recess + Cap</option>
           <option value="nfc_30_recess">NFC 30mm Recess + Cap</option>
@@ -5804,35 +6151,35 @@ function renderInspector(){
         </select>
       </div>
       <div class="g2">
-        <div class="fld"><label>Custom Ø (mm)</label><input type="number" id="e_ndiam" min="4" max="50" step="0.2" value="${dCur}"></div>
-        <div class="fld"><label>Depth (mm)</label><input type="number" id="e_ndep" min="0.4" max="12" step="0.2" value="${l.custom_depth || 1.2}"></div>
+        <div class="fld"><label>${tr("custom_d")}</label><input type="number" id="e_ndiam" min="4" max="50" step="0.2" value="${dCur}"></div>
+        <div class="fld"><label>${tr("depth_mm")}</label><input type="number" id="e_ndep" min="0.4" max="12" step="0.2" value="${l.custom_depth || 1.2}"></div>
       </div>
-      <label class="chk"><input type="checkbox" id="e_nemb" ${l.embedded ? "checked" : ""}> Sealed Cavity (Pause-to-Insert)</label>`;
+      <label class="chk"><input type="checkbox" id="e_nemb" ${l.embedded ? "checked" : ""}> ${tr("sealed_cav")}</label>`;
   }
 
   const showStyle = (l.type !== "loop" && l.type !== "nfc" && l.type !== "hole");
   box.innerHTML = `
-    <div class="sec-h"><span>✨ ${l.type.toUpperCase()}</span><button type="button" class="tbtn" id="btnBackBase" style="padding:2px 6px;font-size:10px;">Base ↗</button></div>
+    <div class="sec-h"><span>✨ ${l.type.toUpperCase()}</span><button type="button" class="tbtn" id="btnBackBase" style="padding:2px 6px;font-size:10px;">${tr("base_back")}</button></div>
     ${extra}
     ${showStyle ? `
     <div class="g3">
-      <div class="fld"><label>Mode</label><select id="e_mode"><option value="raise">Raise</option><option value="flush">Flush AMS</option><option value="cut">Cut / Hole</option></select></div>
-      <div class="fld"><label>Depth/H</label><input type="number" id="e_zh" min="0.4" max="6" step="0.2" value="${l.z_h || 0.8}"></div>
-      <div class="fld"><label>Color</label><input type="color" id="e_col" value="${l.color || "#38BDF8"}"></div>
+      <div class="fld"><label>${tr("mode_lbl")}</label><select id="e_mode"><option value="raise">${tr("mode_raise")}</option><option value="flush">${tr("mode_flush")}</option><option value="cut">${tr("mode_cut")}</option></select></div>
+      <div class="fld"><label>${tr("depth_h")}</label><input type="number" id="e_zh" min="0.4" max="6" step="0.2" value="${l.z_h || 0.8}"></div>
+      <div class="fld"><label>${tr("color_lbl")}</label><input type="color" id="e_col" value="${l.color || "#38BDF8"}"></div>
     </div>` : ""}
     <div class="g3">
       <div class="fld"><label>X (mm)</label><input type="number" id="e_x" step="0.5" value="${Number(l.x).toFixed(1)}"></div>
       <div class="fld"><label>Y (mm)</label><input type="number" id="e_y" step="0.5" value="${Number(l.y).toFixed(1)}"></div>
-      <div class="fld"><label>Rot °</label><input type="number" id="e_rot" step="5" value="${Math.round(l.rot || 0)}"></div>
+      <div class="fld"><label>${tr("rot_lbl")}</label><input type="number" id="e_rot" step="5" value="${Math.round(l.rot || 0)}"></div>
     </div>
     ${showStyle ? `
     <div class="g2">
-      <div class="fld"><label>W (mm)</label><input type="number" id="e_w" min="2" max="220" step="1" value="${Math.round(l.w)}"></div>
-      <div class="fld"><label>H (mm)</label><input type="number" id="e_h" min="2" max="220" step="1" value="${Math.round(l.h)}"></div>
+      <div class="fld"><label>${tr("w_mm")}</label><input type="number" id="e_w" min="2" max="220" step="1" value="${Math.round(l.w)}"></div>
+      <div class="fld"><label>${tr("h_mm")}</label><input type="number" id="e_h" min="2" max="220" step="1" value="${Math.round(l.h)}"></div>
     </div>` : ""}
     <div class="g2" style="margin-top:4px;">
-      <button type="button" class="tbtn" id="btnDup" style="justify-content:center;">📋 Duplicate</button>
-      <button type="button" class="tbtn danger" id="btnDel" style="justify-content:center;">🗑️ Delete</button>
+      <button type="button" class="tbtn" id="btnDup" style="justify-content:center;">📋 ${tr("btn_dup")}</button>
+      <button type="button" class="tbtn danger" id="btnDel" style="justify-content:center;">🗑️ ${tr("btn_del")}</button>
     </div>
   `;
 
@@ -5840,7 +6187,7 @@ function renderInspector(){
   box.querySelector("#btnDup").onclick = () => {
     pushUndo();
     const copy = JSON.parse(JSON.stringify(l));
-    copy.id = mkId(); copy.x += 5; copy.y -= 5;
+    copy.id = mkId(); copy.x += 5; copy.y -= 5; if (copy.auto_dock) copy.auto_dock = false;
     scene.layers.push(copy); selId = copy.id;
     if (copy.type === "qr") requestQR(copy);
     refreshAll();
@@ -5852,8 +6199,8 @@ function renderInspector(){
   };
 
   const bnd = (id, fn) => { const el = box.querySelector("#" + id); if (el) { el.oninput = e => { fn(e); schedule3DRebuild(160); }; el.onchange = e => { fn(e); schedule3DRebuild(40); }; } };
-  bnd("e_x", e => { l.x = parseFloat(e.target.value) || 0; drawStage(); });
-  bnd("e_y", e => { l.y = parseFloat(e.target.value) || 0; drawStage(); });
+  bnd("e_x", e => { l.x = parseFloat(e.target.value) || 0; if (l.auto_dock) { l.auto_dock = false; const ad = box.querySelector("#e_adock"); if (ad) ad.checked = false; } drawStage(); });
+  bnd("e_y", e => { l.y = parseFloat(e.target.value) || 0; if (l.auto_dock) { l.auto_dock = false; const ad = box.querySelector("#e_adock"); if (ad) ad.checked = false; } drawStage(); });
   bnd("e_rot", e => { l.rot = parseFloat(e.target.value) || 0; drawStage(); });
   if (showStyle) {
     box.querySelector("#e_mode").value = l.mode || "raise";
@@ -5865,13 +6212,14 @@ function renderInspector(){
   }
   if (l.type === "text") {
     box.querySelector("#e_txt").value = l.text || "";
-    box.querySelector("#e_font").value = (l.font_id && customFonts[l.font_id]) ? ("custom:" + l.font_id) : (l.font || "sans");
+    box.querySelector("#e_font").value = (l.font_id && customFonts[l.font_id]) ? ("custom:" + l.font_id) : ((l.font_id && String(l.font_id).startsWith("sys_")) ? ("sys:" + l.font_id) : (l.font || "sans"));
+    _bindFontFilter(box.querySelector("#e_font_q"), box.querySelector("#e_font"), '<option value="sans">Bold Sans</option><option value="impact">Impact Display</option><option value="serif">Classic Serif</option><option value="mono">Tech Mono</option><option value="script">Brush Script</option>', l.font_id);
     bnd("e_txt", e => { l.text = e.target.value; drawStage(); renderLayersList(); });
     bnd("e_font", e => {
       const v = e.target.value;
-      if (v.startsWith("custom:")) { l.font_id = v.slice(7); }
-      else { delete l.font_id; l.font = v; }
-      drawStage(); renderInspector();
+      if (v.startsWith("custom:")) { l.font_id = v.slice(7); drawStage(); renderInspector(); }
+      else if (v.startsWith("sys:")) { l.font_id = v.slice(4); loadSystemFontIfNeeded(l.font_id); }
+      else { delete l.font_id; l.font = v; drawStage(); renderInspector(); }
     });
     bnd("e_bold", e => { l.bold = e.target.checked; drawStage(); });
     bnd("e_ital", e => { l.italic = e.target.checked; drawStage(); });
@@ -5910,6 +6258,7 @@ function renderInspector(){
   } else if (l.type === "loop") {
     bnd("e_od", e => { l.od = Math.max(6, parseFloat(e.target.value)||10.4); drawStage(); });
     bnd("e_id", e => { l.id_mm = Math.max(2, parseFloat(e.target.value)||4.8); drawStage(); });
+    bnd("e_adock", e => { l.auto_dock = e.target.checked; drawStage(); });
   } else if (l.type === "hole") {
     bnd("e_hdiam", e => { l.diam = Math.max(1.5, Math.min(40, parseFloat(e.target.value)||5)); l.w = l.diam; l.h = l.diam; drawStage(); renderLayersList(); });
     bnd("e_hrim", e => { l.rim_od = Math.max(0, Math.min(50, parseFloat(e.target.value)||0)); drawStage(); });
@@ -6068,7 +6417,9 @@ function doExport(fmt){
       if (payload.base && (payload.base.builder === "paracord_beads" || payload.base.builder === "spinning_gear" || payload.base.builder === "flexi_name")) l.char_masks = rasterizeCharMasksForText(l.text, l);
     }
   });
-  sendMsg({action:"export", format:fmt, scene:payload});
+  const _em = (document.getElementById("chkExpDir") && document.getElementById("chkExpDir").checked) ? "custom_dir" : "download";
+  const _ed = (document.getElementById("inpExpDir") ? document.getElementById("inpExpDir").value.trim() : "");
+  sendMsg({action:"export", format:fmt, scene:payload, export_mode:_em, custom_export_dir:_ed});
 }
 
 // Add Element Buttons
@@ -6332,13 +6683,47 @@ document.querySelectorAll(".recbtn").forEach(btn => {
 // Custom .TTF / .OTF Font Upload
 const FONT_STORE_KEY = "orca_customizer_fonts_v4";
 
-function _customFontOptgroup(activeFid){
-  const ids = Object.keys(customFonts || {});
-  if (!ids.length) return "";
-  return `<optgroup label="Installed Custom Fonts">` + ids.map(fid => {
-    const nm = String((customFonts[fid] && customFonts[fid].name) || fid).replace(/</g, "&lt;");
-    return `<option value="custom:${fid}" ${activeFid === fid ? "selected" : ""}>${nm}</option>`;
-  }).join("") + `</optgroup>`;
+function _customFontOptgroup(activeFid, filterText){
+  const q = String(filterText || "").trim().toLowerCase();
+  let html = "";
+  const ids = Object.keys(customFonts || {}).filter(fid => {
+    if (!q || fid === activeFid) return true;
+    return String((customFonts[fid] && customFonts[fid].name) || fid).toLowerCase().includes(q);
+  });
+  if (ids.length) {
+    html += `<optgroup label="Custom Fonts (${ids.length})">` + ids.map(fid => {
+      const nm = String((customFonts[fid] && customFonts[fid].name) || fid).replace(/</g, "&lt;");
+      return `<option value="custom:${fid}" ${activeFid === fid ? "selected" : ""}>${nm}</option>`;
+    }).join("") + `</optgroup>`;
+  }
+  if (systemFontsList && systemFontsList.length) {
+    const matched = q
+      ? systemFontsList.filter(sf => sf.id === activeFid || String(sf.name || sf.id).toLowerCase().includes(q))
+      : systemFontsList;
+    if (matched.length) {
+      const lbl = q ? `System Fonts (${matched.length}/${systemFontsList.length})` : `System Fonts (${systemFontsList.length})`;
+      html += `<optgroup label="${lbl}">` + matched.map(sf => {
+        const nm = String(sf.name || sf.id).replace(/</g, "&lt;");
+        return `<option value="sys:${sf.id}" ${activeFid === sf.id ? "selected" : ""}>${nm}</option>`;
+      }).join("") + `</optgroup>`;
+    }
+  }
+  return html;
+}
+function _bindFontFilter(inpEl, selEl, builtinsHtml, activeFid){
+  if (!inpEl || !selEl) return;
+  inpEl.oninput = () => {
+    const curVal = selEl.value;
+    const q = inpEl.value.trim().toLowerCase();
+    selEl.innerHTML = (q ? "" : builtinsHtml) + _customFontOptgroup(activeFid, q) + (q ? builtinsHtml : "");
+    if ([...selEl.options].some(o => o.value === curVal)) selEl.value = curVal;
+  };
+}
+function loadSystemFontIfNeeded(fid){
+  if (!fid) return;
+  if (loadedSystemFonts[fid]) { refreshAll(); return; }
+  showStatus("⏳ Loading system font...", "");
+  sendMsg({action:"load_system_font", font_id:fid});
 }
 
 function saveCustomFontsStore(){
@@ -6945,6 +7330,22 @@ function draw3DOverlay(){
     return [(ev.clientX - r.left) * (cv.width / Math.max(1, r.width)), (ev.clientY - r.top) * (cv.height / Math.max(1, r.height))];
   }
 
+  function _hitBody3D(l, px, py){
+    if (!_isLayerMovable3D(l)) return false;
+    const wpt = screenToWorldXY3D(px, py, _layerZPlane(l));
+    if (!wpt) return false;
+    const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+    const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
+    const rad = (Number(l.rot || 0)) * Math.PI / 180;
+    const ca = Math.cos(rad), sa = Math.sin(rad);
+    const lx = dx * ca - dy * sa, ly = dx * sa + dy * ca;
+    const isHw = (l.type === "loop" || l.type === "hole" || l.type === "nfc");
+    const pad = isHw ? 4.0 : 2.5;
+    const hw = Math.max(4, Number(l.type === "loop" ? (l.od || l.w || 10.4) : (l.w || 16))) * 0.5 + pad;
+    const hh = Math.max(4, Number(l.type === "loop" ? (l.od || l.h || 10.4) : (l.h || 10))) * 0.5 + pad;
+    return (Math.abs(lx) <= hw && Math.abs(ly) <= hh);
+  }
+
   function _hitTest3D(px, py){
     if (!_camProj || !scene || !scene.layers || tool3dMode !== "move") return null;
     if (selId) {
@@ -6952,26 +7353,34 @@ function draw3DOverlay(){
       if (_isLayerMovable3D(sl)) {
         const g = _layerCornersWorld(sl);
         const rd = worldToScreen3D(g.rotDot[0], g.rotDot[1], g.z);
-        if (rd && Math.hypot(px - rd[0], py - rd[1]) <= 12) return {mode: "rotate", layer: sl};
+        if (rd && Math.hypot(px - rd[0], py - rd[1]) <= 11) return {mode: "rotate", layer: sl};
+        const ctr = worldToScreen3D(g.center[0], g.center[1], g.z);
+        const dCtr = ctr ? Math.hypot(px - ctr[0], py - ctr[1]) : 999;
         const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+        const isSmall = (sl.type === "loop" || sl.type === "hole" || (Number(sl.w || 16) <= 16 && Number(sl.h || 10) <= 16));
+        const cRad = isSmall ? 6.5 : 10.5;
         for (let i = 0; i < pts.length; i++) {
-          if (pts[i] && Math.hypot(px - pts[i][0], py - pts[i][1]) <= 11) return {mode: "resize", layer: sl, corner: i};
+          if (pts[i]) {
+            const dc = Math.hypot(px - pts[i][0], py - pts[i][1]);
+            if (dc <= cRad && (!isSmall || dc < dCtr * 0.85)) return {mode: "resize", layer: sl, corner: i};
+          }
         }
+        // Always prioritize moving the currently selected layer before any overlapping layer
+        if (_hitBody3D(sl, px, py)) return {mode: "move", layer: sl};
       }
     }
+    // Pass 1: compact hardware layers (loop, hole, nfc) get click priority over wide text/image boxes
     for (let i = scene.layers.length - 1; i >= 0; i--) {
       const l = scene.layers[i];
-      if (!_isLayerMovable3D(l)) continue;
-      const wpt = screenToWorldXY3D(px, py, _layerZPlane(l));
-      if (!wpt) continue;
-      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
-      const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
-      const rad = (Number(l.rot || 0)) * Math.PI / 180;
-      const ca = Math.cos(rad), sa = Math.sin(rad);
-      const lx = dx * ca - dy * sa, ly = dx * sa + dy * ca;
-      const hw = Math.max(4, Number(l.w || 16)) * 0.5 + 2.5;
-      const hh = Math.max(4, Number(l.h || 10)) * 0.5 + 2.5;
-      if (Math.abs(lx) <= hw && Math.abs(ly) <= hh) return {mode: "move", layer: l};
+      if (l.type === "loop" || l.type === "hole" || l.type === "nfc") {
+        if (_hitBody3D(l, px, py)) return {mode: "move", layer: l};
+      }
+    }
+    // Pass 2: all other layers
+    for (let i = scene.layers.length - 1; i >= 0; i--) {
+      const l = scene.layers[i];
+      if (l.type === "loop" || l.type === "hole" || l.type === "nfc") continue;
+      if (_hitBody3D(l, px, py)) return {mode: "move", layer: l};
     }
     return null;
   }
@@ -7042,6 +7451,7 @@ function draw3DOverlay(){
       }
       l.x = Math.round(nx * 10) / 10;
       l.y = Math.round(ny * 10) / 10;
+      if (l.auto_dock) l.auto_dock = false;
       _drag3Hud = `X: ${l.x.toFixed(1)}  Y: ${l.y.toFixed(1)} mm`;
     } else if (drag3.mode === "resize") {
       const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
@@ -7235,7 +7645,9 @@ document.getElementById("btnBatchGo").onclick = () => {
   showStatus("⏳ Packing " + items.length + " items with MaxRects + manifold3d...", "");
   const payload = JSON.parse(JSON.stringify(scene));
   const forceRaised = !!document.getElementById("batchRaised").checked;
-  sendMsg({action:"batch_export", scene:payload, rows:rowsPayload, bed_w:bedW, bed_h:bedH, spacing:sp, force_raised:forceRaised});
+  const _em = (document.getElementById("chkExpDir") && document.getElementById("chkExpDir").checked) ? "custom_dir" : "download";
+  const _ed = (document.getElementById("inpExpDir") ? document.getElementById("inpExpDir").value.trim() : "");
+  sendMsg({action:"batch_export", scene:payload, rows:rowsPayload, bed_w:bedW, bed_h:bedH, spacing:sp, force_raised:forceRaised, export_mode:_em, custom_export_dir:_ed});
 };
 
 // Portable Projects Gallery + .JSON Export/Import
@@ -7302,6 +7714,8 @@ document.getElementById("btnStl").onclick = () => doExport("stl");
 
 function applyLang(lc){
   _curLang = I18N[lc] ? lc : "en";
+  const _edInp = document.getElementById("inpExpDir"); if (_edInp) _edInp.placeholder = tr("exp_dir_ph");
+  const _hi = document.getElementById("hudInfo"); if (_hi) _hi.textContent = tr("hud_drag");
   document.documentElement.lang = _curLang;
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const k = el.getAttribute("data-i18n");
@@ -7347,15 +7761,21 @@ function onHostMessage(raw){
     drawStage();
     request3DPreview();
   } else if (d.type === "export_ready" && d.ok) {
-    const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
-    const a = document.createElement("a"); a.href = url; a.download = d.filename;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    const msg = d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)";
-    showStatus("✅ " + msg, "ok");
-    showToast("<b>" + tr("exp_done") + "</b><br>" + msg);
+    if (d.saved_path) {
+      const msg = d.saved_path + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)";
+      showStatus("✅ Saved: " + msg, "ok");
+      showToast("<b>" + tr("exp_done") + "</b><br>" + msg);
+    } else {
+      const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
+      const a = document.createElement("a"); a.href = url; a.download = d.filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const msg = d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges · " + d.elapsed_ms + " ms)";
+      showStatus("✅ " + msg, "ok");
+      showToast("<b>" + tr("exp_done") + "</b><br>" + msg);
+    }
   } else if (d.type === "preview_3d_ready" && d.ok) {
     const wt = document.getElementById("wtBadge");
     if (wt) wt.textContent = (d.open_edges === 0 ? tr("wt_ok") : (tr("wt_err") + d.open_edges));
@@ -7376,10 +7796,40 @@ function onHostMessage(raw){
       sgb.style.display = "flex";
       sgb.innerHTML = "<strong>" + tr("swaps_lbl") + "</strong> " + d.layer_swaps.map(s => `<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:8px;height:8px;border-radius:50%;background:${s.hex};border:1px solid #94a3b8;display:inline-block;"></span>L${s.layer} (${s.z_mm}mm)</span>`).join(" · ");
     }
+    try {
+      if (d.docked_loops && !_drag3Hud && scene && Array.isArray(scene.layers)) {
+        let synced = false;
+        scene.layers.forEach(ly => {
+          if (ly.type === "loop" && ly.auto_dock && d.docked_loops[ly.id]) {
+            const [dxL, dyL] = d.docked_loops[ly.id];
+            if (Math.abs(Number(ly.x) - dxL) > 0.05 || Math.abs(Number(ly.y) - dyL) > 0.05) {
+              ly.x = dxL; ly.y = dyL; synced = true;
+            }
+          }
+        });
+        if (synced && selId) renderInspector();
+      }
+    } catch (_e) {}
     preview3dData = d;
     draw3DStage();
     showStatus("✅ " + tr("prev_3d") + " (" + d.parts.length + " " + tr("parts_w") + " · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " " + tr("open_w") + " · " + d.elapsed_ms + " ms)", "ok");
+  } else if (d.type === "system_fonts_ready" && d.ok) {
+    systemFontsList = Array.isArray(d.fonts) ? d.fonts : [];
+    renderInspector();
   } else if (d.type === "font_ready" && d.ok) {
+    if (d.is_system && d.font_id) {
+      const fam = "OrcaSys_" + d.font_id.replace(/[^a-zA-Z0-9_]/g, "");
+      loadedSystemFonts[d.font_id] = {name: d.font_name || d.font_id, cssFamily: fam};
+      if (d.font_b64 && typeof FontFace !== "undefined") {
+        try {
+          const bin = atob(d.font_b64); const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          const ff = new FontFace(fam, arr.buffer);
+          ff.load().then(lf => { document.fonts.add(lf); drawStage(); }).catch(() => {});
+        } catch (e) {}
+      }
+      renderInspector();
+    }
     showStatus("✅ Font synced for 3D extrusion: " + d.font_name, "ok"); request3DPreview();
   } else if (d.type === "error") {
     showStatus("⚠️ " + d.message, "err");
@@ -7397,6 +7847,29 @@ refreshAll();
 setViewMode("3d");
 applyLang(ls.value);
 loadSavedFonts();
+sendMsg({action:"list_system_fonts"});
+(function initExpDirUI(){
+  const chk = document.getElementById("chkExpDir");
+  const inp = document.getElementById("inpExpDir");
+  if (!chk || !inp) return;
+  try {
+    const cfgMode = __INIT_EXP_MODE__;
+    const cfgDir = __INIT_EXP_DIR__;
+    const saved = JSON.parse(localStorage.getItem("orca_customizer_exp_v43") || "{}");
+    const effMode = (cfgMode === "custom_dir" && cfgDir) ? "custom_dir" : (saved.mode || cfgMode || "download");
+    const effDir = cfgDir || saved.dir || "";
+    chk.checked = Boolean(effMode === "custom_dir");
+    inp.value = effDir;
+    inp.style.display = chk.checked ? "inline-block" : "none";
+  } catch (e) {}
+  const save = () => {
+    inp.style.display = chk.checked ? "inline-block" : "none";
+    try { localStorage.setItem("orca_customizer_exp_v43", JSON.stringify({mode: chk.checked ? "custom_dir" : "download", dir: inp.value.trim()})); } catch (e) {}
+  };
+  chk.onchange = save;
+  inp.oninput = save;
+  inp.placeholder = tr("exp_dir_ph");
+})();
 </script></body></html>
 """
 
@@ -7407,10 +7880,10 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 
 
 # =============================================================================
-# 8. Native Dark-Mode v3.5.0 Configuration Page
+# 8. Native Adaptive Configuration Page (v4.3.0 — 7 Languages + Custom Export Folder)
 # =============================================================================
 CONFIG_UI_V3_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v3.5.0 Settings</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v4.3.0 Settings</title>
 <style>
 :root{
   --bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#64748b;
@@ -7431,7 +7904,7 @@ CONFIG_UI_V3_HTML = r"""<!DOCTYPE html>
 }
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
 html,body{background:var(--bg);color:var(--fg);padding:8px 10px;font-size:12.5px;}
-.card{max-width:640px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;}
+.card{max-width:660px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;}
 .hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px;flex-wrap:wrap;}
 h1{font-size:14.5px;font-weight:800;color:var(--pri);display:flex;align-items:center;gap:6px;}
 .pill{font-size:10.5px;padding:2px 7px;border-radius:99px;background:var(--pill-bg);color:var(--pill-fg);font-weight:700;}
@@ -7439,29 +7912,32 @@ h1{font-size:14.5px;font-weight:800;color:var(--pri);display:flex;align-items:ce
 .grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:10px;}
 .fld{display:flex;flex-direction:column;gap:4px;}
 label{font-size:11px;font-weight:600;color:var(--fg);}
-select,input[type="number"]{background:var(--inp-bg);color:var(--fg);border:1px solid var(--inp-bd);border-radius:6px;padding:5px 7px;font-size:12px;width:100%;}
+select,input[type="number"],input[type="text"]{background:var(--inp-bg);color:var(--fg);border:1px solid var(--inp-bd);border-radius:6px;padding:5px 7px;font-size:12px;width:100%;}
 input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border-radius:6px;background:var(--inp-bg);padding:2px;cursor:pointer;}
+.exp-box{background:var(--note-bg);border:1px solid var(--note-bd);border-radius:8px;padding:9px 11px;margin-bottom:10px;display:flex;flex-direction:column;gap:7px;}
+.chk{display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:600;cursor:pointer;}
+.hint{font-size:10.5px;color:var(--muted);}
 .note{font-size:11px;color:var(--muted);background:var(--note-bg);border:1px solid var(--note-bd);border-radius:7px;padding:7px 9px;line-height:1.4;}
 </style></head>
 <body>
 <div class="card">
   <div class="hdr">
-    <h1>Orca Customizer Studio <span class="pill">v3.5.0 · 3D Pro Studio</span></h1>
+    <h1>Orca Customizer Studio <span class="pill">v4.3.0 · Pro Ecosystem</span></h1>
   </div>
-  <div class="sub">100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d</div>
+  <div class="sub" id="lbl_sub">100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d</div>
   <div class="grid">
     <div class="fld">
-      <label>Config Theme</label>
+      <label id="lbl_theme">Config Theme</label>
       <select id="cfg_theme">
-        <option value="auto">Auto (Follow System/Orca)</option>
-        <option value="light">Light Mode</option>
-        <option value="dark">Dark Mode</option>
+        <option value="auto" id="opt_tauto">Auto (Follow System/Orca)</option>
+        <option value="light" id="opt_tlight">Light Mode</option>
+        <option value="dark" id="opt_tdark">Dark Mode</option>
       </select>
     </div>
     <div class="fld">
-      <label>Interface Language</label>
+      <label id="lbl_lang">Interface Language</label>
       <select id="cfg_lang">
-        <option value="auto">Auto (OrcaSlicer)</option>
+        <option value="auto" id="opt_lauto">Auto (OrcaSlicer)</option>
         <option value="en">English</option>
         <option value="pt">Português</option>
         <option value="es">Español</option>
@@ -7472,27 +7948,61 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
       </select>
     </div>
     <div class="fld">
-      <label>Default Thickness (mm)</label>
+      <label id="lbl_thick">Default Thickness (mm)</label>
       <input type="number" id="cfg_thick" min="1.2" max="12" step="0.2" value="3.2">
     </div>
   </div>
   <div class="grid" style="grid-template-columns:1fr 1fr;">
     <div class="fld">
-      <label>Default Base Color</label>
+      <label id="lbl_bcol">Default Base Color</label>
       <input type="color" id="cfg_bcol" value="#0F172A">
     </div>
     <div class="fld">
-      <label>Default Accent Color</label>
+      <label id="lbl_acol">Default Accent Color</label>
       <input type="color" id="cfg_acol" value="#38BDF8">
     </div>
   </div>
-  <div class="note">
-    All geometry is generated 100% offline inside OrcaSlicer using <b>manifold3d</b>, <b>edt</b>, <b>shapely</b>, <b>contourpy</b>, <b>segno</b> &amp; <b>fonttools</b> (0 open edges).
+  <div class="exp-box">
+    <label class="chk"><input type="checkbox" id="cfg_exp_custom"> <span id="lbl_exp_chk">Save exported .3MF / .STL files directly to a custom folder (optional)</span></label>
+    <div class="fld">
+      <label id="lbl_exp_dir">Custom Export Folder Path</label>
+      <input type="text" id="cfg_exp_dir" placeholder="C:\Users\You\3D_Exports or /home/you/3D_Exports">
+    </div>
+    <div class="hint" id="lbl_exp_hint">Leave unchecked to use the standard browser/OrcaSlicer download dialog.</div>
+  </div>
+  <div class="note" id="lbl_note">
+    All geometry is generated 100% offline inside OrcaSlicer using <b>manifold3d</b>, <b>shapely</b>, <b>contourpy</b>, <b>segno</b> &amp; <b>fonttools</b> (0 open edges).
   </div>
 </div>
 <script>
 const INIT_CFG = __INIT_CFG__;
-function applyTheme(t){ if (window.applyAdaptiveTheme && (t === "light" || t === "dark")) { const ts = document.getElementById("themeSel"); if (!ts || ts.value === "auto") window.applyAdaptiveTheme(t); } 
+const CFG_I18N = {
+  en:{sub:"100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d",theme:"Config Theme",lang:"Interface Language",thick:"Default Thickness (mm)",bcol:"Default Base Color",acol:"Default Accent Color",exp_chk:"Save exported .3MF / .STL files directly to a custom folder (optional)",exp_dir:"Custom Export Folder Path",exp_hint:"Leave unchecked to use the standard browser/OrcaSlicer download dialog.",tauto:"Auto (Follow System/Orca)",tlight:"Light Mode",tdark:"Dark Mode",lauto:"Auto (OrcaSlicer)"},
+  pt:{sub:"Estúdio 3D Visual 100% Offline por @sevenlabs3d",theme:"Tema da Interface",lang:"Idioma da Interface",thick:"Espessura Padrão (mm)",bcol:"Cor Padrão da Base",acol:"Cor de Destaque Padrão",exp_chk:"Salvar arquivos .3MF / .STL direto em uma pasta personalizada (opcional)",exp_dir:"Pasta de Exportação Personalizada",exp_hint:"Deixe desmarcado para usar o salvamento padrão do OrcaSlicer/navegador.",tauto:"Auto (Seguir Sistema/Orca)",tlight:"Modo Claro",tdark:"Modo Escuro",lauto:"Auto (OrcaSlicer)"},
+  es:{sub:"Estudio 3D Visual 100% Offline por @sevenlabs3d",theme:"Tema de Interfaz",lang:"Idioma de Interfaz",thick:"Grosor Predeterminado (mm)",bcol:"Color Base Predeterminado",acol:"Color de Acento Predeterminado",exp_chk:"Guardar archivos .3MF / .STL directamente en una carpeta personalizada (opcional)",exp_dir:"Carpeta de Exportación Personalizada",exp_hint:"Déjalo desmarcado para usar la descarga estándar de OrcaSlicer.",tauto:"Auto (Sistema/Orca)",tlight:"Modo Claro",tdark:"Modo Oscuro",lauto:"Auto (OrcaSlicer)"},
+  de:{sub:"100% Offline 3D-Visual-Studio von @sevenlabs3d",theme:"Design-Thema",lang:"Sprache",thick:"Standard-Dicke (mm)",bcol:"Standard-Basisfarbe",acol:"Standard-Akzentfarbe",exp_chk:"Exportierte .3MF / .STL-Dateien direkt in einen eigenen Ordner speichern (optional)",exp_dir:"Eigener Export-Ordnerpfad",exp_hint:"Deaktiviert lassen für den Standard-Downloaddialog.",tauto:"Auto (System/Orca)",tlight:"Hell",tdark:"Dunkel",lauto:"Auto (OrcaSlicer)"},
+  fr:{sub:"Studio 3D Visuel 100% Hors-ligne par @sevenlabs3d",theme:"Thème",lang:"Langue de l'interface",thick:"Épaisseur par défaut (mm)",bcol:"Couleur de base par défaut",acol:"Couleur d'accent par défaut",exp_chk:"Enregistrer les fichiers .3MF / .STL dans un dossier personnalisé (optionnel)",exp_dir:"Chemin du dossier d'exportation",exp_hint:"Laissez décoché pour utiliser le téléchargement standard.",tauto:"Auto (Système/Orca)",tlight:"Clair",tdark:"Sombre",lauto:"Auto (OrcaSlicer)"},
+  zh:{sub:"由 @sevenlabs3d 打造的 100% 离线可视化 3D 工作室",theme:"界面主题",lang:"界面语言",thick:"默认厚度 (mm)",bcol:"默认底座颜色",acol:"默认强调色",exp_chk:"将导出的 .3MF / .STL 文件直接保存到自定义文件夹（可选）",exp_dir:"自定义导出文件夹路径",exp_hint:"取消勾选将使用默认下载弹窗。",tauto:"自动（跟随系统/Orca）",tlight:"浅色模式",tdark:"深色模式",lauto:"自动 (OrcaSlicer)"},
+  ja:{sub:"@sevenlabs3d による 100% オフライン 3D スタジオ",theme:"テーマ",lang:"表示言語",thick:"デフォルト厚み (mm)",bcol:"デフォルトベース色",acol:"デフォルトアクセント色",exp_chk:"書き出した .3MF / .STL を指定フォルダへ直接保存（任意）",exp_dir:"カスタム保存先フォルダパス",exp_hint:"チェックを外すと標準のダウンロード保存になります。",tauto:"自動（システム/Orca）",tlight:"ライト",tdark:"ダーク",lauto:"自動 (OrcaSlicer)"}
+};
+function applyCfgLang(lc){
+  const k = CFG_I18N[lc] ? lc : (CFG_I18N[INIT_CFG._resolved_lang] ? INIT_CFG._resolved_lang : "en");
+  const d = CFG_I18N[k] || CFG_I18N.en;
+  document.getElementById("lbl_sub").textContent = d.sub;
+  document.getElementById("lbl_theme").textContent = d.theme;
+  document.getElementById("lbl_lang").textContent = d.lang;
+  document.getElementById("lbl_thick").textContent = d.thick;
+  document.getElementById("lbl_bcol").textContent = d.bcol;
+  document.getElementById("lbl_acol").textContent = d.acol;
+  document.getElementById("lbl_exp_chk").textContent = d.exp_chk;
+  document.getElementById("lbl_exp_dir").textContent = d.exp_dir;
+  document.getElementById("lbl_exp_hint").textContent = d.exp_hint;
+  document.getElementById("opt_tauto").textContent = d.tauto;
+  document.getElementById("opt_tlight").textContent = d.tlight;
+  document.getElementById("opt_tdark").textContent = d.tdark;
+  document.getElementById("opt_lauto").textContent = d.lauto;
+}
+function applyTheme(t){
   if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
   else document.documentElement.removeAttribute("data-theme");
 }
@@ -7501,23 +8011,35 @@ if (INIT_CFG.ui_language) document.getElementById("cfg_lang").value = INIT_CFG.u
 if (INIT_CFG.default_base_thickness) document.getElementById("cfg_thick").value = INIT_CFG.default_base_thickness;
 if (INIT_CFG.default_base_color) document.getElementById("cfg_bcol").value = INIT_CFG.default_base_color;
 if (INIT_CFG.default_accent_color) document.getElementById("cfg_acol").value = INIT_CFG.default_accent_color;
+document.getElementById("cfg_exp_custom").checked = (INIT_CFG.export_mode === "custom_dir");
+document.getElementById("cfg_exp_dir").value = INIT_CFG.custom_export_dir || "";
+applyCfgLang(INIT_CFG.ui_language === "auto" ? INIT_CFG._resolved_lang : INIT_CFG.ui_language);
+
 function emitCfg(){
   const th = document.getElementById("cfg_theme").value;
+  const lg = document.getElementById("cfg_lang").value;
   applyTheme(th);
+  applyCfgLang(lg === "auto" ? INIT_CFG._resolved_lang : lg);
+  const expMode = document.getElementById("cfg_exp_custom").checked ? "custom_dir" : "download";
+  const expDir = document.getElementById("cfg_exp_dir").value.trim();
   const payload = {
     ui_theme: th,
-    ui_language: document.getElementById("cfg_lang").value,
+    ui_language: lg,
     default_base_thickness: parseFloat(document.getElementById("cfg_thick").value) || 3.2,
     default_base_color: document.getElementById("cfg_bcol").value,
     default_accent_color: document.getElementById("cfg_acol").value,
+    export_mode: expMode,
+    custom_export_dir: expDir,
   };
+  try { localStorage.setItem("orca_customizer_exp_v43", JSON.stringify({mode: expMode, dir: expDir})); } catch (e) {}
   if (window.orca && typeof window.orca.postMessage === "function") {
     window.orca.postMessage(JSON.stringify({action:"save_config", ...payload}));
   }
 }
-["cfg_theme","cfg_lang","cfg_thick","cfg_bcol","cfg_acol"].forEach(id => {
+["cfg_theme","cfg_lang","cfg_thick","cfg_bcol","cfg_acol","cfg_exp_custom"].forEach(id => {
   document.getElementById(id).addEventListener("change", emitCfg);
 });
+document.getElementById("cfg_exp_dir").addEventListener("input", emitCfg);
 </script>
 </body></html>"""
 
@@ -7528,7 +8050,53 @@ _DEFAULT_V3_CFG: Dict[str, Any] = {
     "default_base_thickness": 3.2,
     "default_base_color": "#0F172A",
     "default_accent_color": "#38BDF8",
+    "export_mode": "download",
+    "custom_export_dir": "",
 }
+_CFG_FILE_PATH = os.path.join(os.path.expanduser("~"), ".orca_customizer_studio_cfg.json")
+
+
+def _load_v3_cfg() -> Dict[str, Any]:
+    cfg = dict(_DEFAULT_V3_CFG)
+    try:
+        if os.path.isfile(_CFG_FILE_PATH):
+            with open(_CFG_FILE_PATH, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for k in _DEFAULT_V3_CFG:
+                    if k in raw:
+                        cfg[k] = raw[k]
+    except Exception:
+        pass
+    return cfg
+
+
+def _save_v3_cfg(updates: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = _load_v3_cfg()
+    for k in _DEFAULT_V3_CFG:
+        if k in updates:
+            cfg[k] = updates[k]
+            _DEFAULT_V3_CFG[k] = updates[k]
+    try:
+        with open(_CFG_FILE_PATH, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return cfg
+
+
+def _render_config_ui_html() -> str:
+    cfg = _load_v3_cfg()
+    rl = "en"
+    if orca and hasattr(orca, "get_language"):
+        try:
+            lc = str(orca.get_language() or "en").lower()[:2]
+            if lc in ("en", "pt", "es", "de", "fr", "zh", "ja"):
+                rl = lc
+        except Exception:
+            pass
+    cfg["_resolved_lang"] = rl
+    return CONFIG_UI_V3_HTML.replace("__INIT_CFG__", json.dumps(cfg, ensure_ascii=False))
 
 
 class OrcaCustomizerPageCapability(_PagesBase):
@@ -7536,15 +8104,13 @@ class OrcaCustomizerPageCapability(_PagesBase):
     def has_config_ui(self) -> bool: return True
     def get_default_config(self) -> Dict[str, Any]: return dict(_DEFAULT_V3_CFG)
     def get_config_ui(self) -> str:
-        return CONFIG_UI_V3_HTML.replace("__INIT_CFG__", json.dumps(_DEFAULT_V3_CFG))
+        return _render_config_ui_html()
     def get_ui(self) -> str: return CustomizerV3Controller.render_html()
     def get_html(self) -> str: return self.get_ui()
     def on_message(self, raw: Any) -> None:
         d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         if str(d.get("action", "")) == "save_config":
-            for k in _DEFAULT_V3_CFG:
-                if k in d:
-                    _DEFAULT_V3_CFG[k] = d[k]
+            _save_v3_cfg(d)
             return
         post_fn = (lambda m: self.post_message(json.dumps(m))) if hasattr(self, "post_message") else (lambda _m: None)
         CustomizerV3Controller.handle_message(d, post_fn)
@@ -7555,14 +8121,18 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
     def has_config_ui(self) -> bool: return True
     def get_default_config(self) -> Dict[str, Any]: return dict(_DEFAULT_V3_CFG)
     def get_config_ui(self) -> str:
-        return CONFIG_UI_V3_HTML.replace("__INIT_CFG__", json.dumps(_DEFAULT_V3_CFG))
+        return _render_config_ui_html()
+    def on_message(self, raw: Any) -> None:
+        d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        if str(d.get("action", "")) == "save_config":
+            _save_v3_cfg(d)
     def on_unload(self) -> None: CustomizerV3Controller.close_dock()
     def execute(self) -> Any:
         if not orca:
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v4.2.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v4.3.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
