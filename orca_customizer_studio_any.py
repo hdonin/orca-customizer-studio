@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d<4", "edt", "shapely", "contourpy", "segno", "fonttools>=4.69.1", "lxml>=6.2.1"]
+# dependencies = ["numpy", "manifold3d<4", "edt", "shapely", "contourpy", "segno", "fonttools>=4.69.1", "lxml>=6.2.1", "pillow"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Customizer Studio"
-# description = "100% offline 3D Product & Customizer Ecosystem powered by manifold3d, shapely, fonttools, segno & lxml: 26 unified templates including Spinning Gear Keychain (V-groove PIP), Flexi Name, Dual Name Illusion, Layered Shapes, Music/Wi-Fi QR Plaque, WebGL2 60 FPS preview, 60-item Batch .3MF & Auto Light/Dark Theme."
+# description = "40-Template Commercial 3D Product & Customizer Ecosystem with Built-in Multi-AI Art Studio (6 providers incl. free Cloudflare FLUX.1/FLUX.2 Img2Img), Concentric Passthrough Fidget, Custom Name Pen Holder, Sliding Tile Puzzle, Tumbler Nameplate, Clog Charm, AirTag Case, 1-Click Client Proof PNG, Dual-Sided Mode & 60-item Multi-Column Batch .3MF."
 # author = "sevenlabs3d"
-# version = "4.3.0"
+# version = "5.0.0"
 # ///
 """
-Orca Customizer Studio — v4.3.0 (by sevenlabs3d)
+Orca Customizer Studio — v5.0.0 (by sevenlabs3d)
 
 100% Offline Visual Drag-and-Drop 3D Studio (Canva 3D / Make My Sign inside OrcaSlicer 2.5+)
 powered by manifold3d + edt + shapely + contourpy + segno + fonttools + NumPy.
@@ -250,7 +250,7 @@ def _fast_loads(raw: Any) -> Any:
     return raw
 
 
-PLUGIN_VERSION = "4.3.0"
+PLUGIN_VERSION = "5.0.0"
 PLUGIN_NAME = "Orca Customizer Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -2661,6 +2661,1578 @@ class V4ParametricProductBuilders:
         return [events[k] for k in sorted(events.keys())]
 
 
+
+class V5CommercialProductBuilders:
+    """14 new watertight commercial product builders (v5.0.0) + Dual-Sided & Smart Anti-Break Weld."""
+
+    @staticmethod
+    def _m_box(w: float, d: float, h: float, cx: float = 0.0, cy: float = 0.0, z0: float = 0.0) -> Any:
+        mf = m3d.Manifold.cube([float(w), float(d), float(h)], False)
+        return mf.translate([float(cx) - float(w) * 0.5, float(cy) - float(d) * 0.5, float(z0)])
+
+    @staticmethod
+    def _m_cyl(r_bot: float, r_top: float, h: float, segs: int = 48, cx: float = 0.0, cy: float = 0.0, z0: float = 0.0) -> Any:
+        mf = m3d.Manifold.cylinder(float(h), float(r_bot), float(r_top), max(16, int(segs)))
+        return mf.translate([float(cx), float(cy), float(z0)])
+
+    @staticmethod
+    def _m_extrude_poly(poly: Sequence[Pt2], z0: float, z1: float) -> Any:
+        p = list(poly)
+        if len(p) < 3:
+            return None
+        if SmoothVectorizer._signed_area(p) < 0:
+            p = list(reversed(p))
+        cs = m3d.CrossSection([p])
+        if cs.is_empty():
+            return None
+        return m3d.Manifold.extrude(cs, float(z1 - z0)).translate([0.0, 0.0, float(z0)])
+
+    @staticmethod
+    def _primary_text_and_icon(scene: Dict[str, Any]) -> Tuple[str, str, str, str, str, str]:
+        layers = scene.get("layers", []) or []
+        txt, sub, icon_name = "SEVENLABS", "", ""
+        txt_col, sub_col, qr_txt = "#FFFFFF", "#F59E0B", ""
+        t_cnt = 0
+        for lyr in layers:
+            if lyr.get("hidden"):
+                continue
+            lt = str(lyr.get("type", ""))
+            if lt == "text":
+                s = str(lyr.get("text", "")).strip()
+                if t_cnt == 0 and s:
+                    txt = s
+                    txt_col = str(lyr.get("color", "#FFFFFF")).upper()
+                elif t_cnt == 1 and s:
+                    sub = s
+                    sub_col = str(lyr.get("color", "#F59E0B")).upper()
+                t_cnt += 1
+            elif lt == "icon" and not icon_name:
+                icon_name = str(lyr.get("icon", "star"))
+            elif lt == "qr" and not qr_txt:
+                qr_txt = str(lyr.get("qr_text", "")).strip()
+        return txt, sub, icon_name, txt_col, sub_col, qr_txt
+
+    @staticmethod
+    def _build_text_cs(
+        text: str,
+        target_w: float,
+        target_h: float,
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+        layer_idx: int = 0,
+    ) -> Optional[Any]:
+        if not text or not text.strip():
+            return None
+        layers = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text"]
+        lyr = layers[layer_idx] if layer_idx < len(layers) else (layers[0] if layers else {})
+        fid = str(lyr.get("font_id", "") or "")
+        fbytes = font_cache.get(fid) if (font_cache and fid) else None
+        if fbytes and FontVectorHelper.available():
+            polys = FontVectorHelper.extract_text_polygons(fbytes, text.strip(), target_w=target_w, target_h=target_h)
+            if polys:
+                cs = m3d.CrossSection(polys)
+                if not cs.is_empty():
+                    return cs
+        # High-res browser canvas text mask (supports ALL built-in, system & accented fonts cleanly!)
+        mk = None
+        if lyr and lyr.get("mask_b64"):
+            try:
+                mk = CustomizerV3Engine._decode_mask_b64(lyr["mask_b64"], int(lyr.get("mask_w", 0)), int(lyr.get("mask_h", 0)))
+            except Exception:
+                mk = None
+        if mk is None or not np.any(mk):
+            mk = fallback_text_mask(text.strip())
+        if mk is None or not np.any(mk):
+            return None
+        mh, mw = mk.shape
+        px = min(float(target_w) / max(1, mw), float(target_h) / max(1, mh))
+        polys = SmoothVectorizer.extract_polygons(mk, px_mm=px, smooth_iters=2)
+        if not polys:
+            return None
+        xs = [p[0] for pl in polys for p in pl]
+        ys = [p[1] for pl in polys for p in pl]
+        cx = 0.5 * (min(xs) + max(xs))
+        cy = 0.5 * (min(ys) + max(ys))
+        centered = [[(x - cx, y - cy) for (x, y) in pl] for pl in polys]
+        cs = m3d.CrossSection(centered)
+        return cs if not cs.is_empty() else None
+
+    @classmethod
+    def _extract_layer_colored_cs(cls, lyr: Dict[str, Any], image_cache: Dict[str, Any]) -> List[Tuple[Any, str]]:
+        """Extract list of (CrossSection, hex_color) preserving all real colors on multicolor images, or single color on mono/icons/shapes."""
+        lt = str(lyr.get("type", ""))
+        lw = max(4.0, float(lyr.get("w", 20.0)))
+        lh = max(4.0, float(lyr.get("h", 20.0)))
+        if lt == "image":
+            rgba = image_cache.get(str(lyr.get("img_id", "")))
+            if rgba is None:
+                return []
+            n_cols = max(1, int(lyr.get("img_colors", 4)))
+            lmap, pal = quantize_rgba_smooth(
+                rgba,
+                n_colors=n_cols,
+                remove_bg=bool(lyr.get("img_rembg", True)),
+                bg_tol=float(lyr.get("img_bgtol", 18.0)),
+            )
+            mk_all = (lmap >= 0)
+            if not np.any(mk_all):
+                return []
+            ys_fg, xs_fg = np.where(mk_all)
+            r0, r1 = int(ys_fg.min()), int(ys_fg.max()) + 1
+            c0, c1 = int(xs_fg.min()), int(xs_fg.max()) + 1
+            lmap_c = lmap[r0:r1, c0:c1]
+            ch, cw = lmap_c.shape
+            px = min(lw / max(1, cw), lh / max(1, ch))
+            # Shared center across all color layers so every color aligns to 0.00mm
+            cx_mm = cw * px * 0.5
+            cy_mm = ch * px * 0.5
+            if n_cols == 1 or len(pal) <= 1:
+                polys = SmoothVectorizer.extract_polygons(lmap_c >= 0, px_mm=px, smooth_iters=2)
+                if not polys:
+                    return []
+                cs = m3d.CrossSection([[(x - cx_mm, y - cy_mm) for (x, y) in pl] for pl in polys])
+                if cs.is_empty():
+                    return []
+                return [(cs, str(lyr.get("color", "#0F172A")).upper())]
+            out: List[Tuple[Any, str]] = []
+            for ci, hx in enumerate(pal):
+                mk_c = (lmap_c == ci)
+                if not np.any(mk_c):
+                    continue
+                polys = SmoothVectorizer.extract_polygons(mk_c, px_mm=px, smooth_iters=2)
+                if not polys:
+                    continue
+                cs_c = m3d.CrossSection([[(x - cx_mm, y - cy_mm) for (x, y) in pl] for pl in polys])
+                if not cs_c.is_empty():
+                    out.append((cs_c, str(hx).upper()))
+            return out
+        cs = cls._extract_layer_cs(lyr, image_cache)
+        if cs is None or cs.is_empty():
+            return []
+        return [(cs, str(lyr.get("color", "#0F172A")).upper())]
+
+    @staticmethod
+    def _build_icon_or_image_cs(
+        scene: Dict[str, Any],
+        image_cache: Dict[str, Any],
+        target_size: float = 28.0,
+    ) -> Optional[Any]:
+        layers = scene.get("layers", []) or []
+        for pref_types in (("image",), ("icon", "shape")):
+            for lyr in layers:
+                if lyr.get("hidden") or lyr.get("type") not in pref_types:
+                    continue
+                tmp = dict(lyr)
+                tmp["w"] = float(target_size)
+                tmp["h"] = float(target_size)
+                cs = V5CommercialProductBuilders._extract_layer_cs(tmp, image_cache)
+                if cs is not None and not cs.is_empty():
+                    return cs
+        poly = SmoothVectorizer.make_shape_poly("star", target_size, target_size, target_size * 0.18)
+        if SmoothVectorizer._signed_area(poly) < 0:
+            poly = list(reversed(poly))
+        return m3d.CrossSection([poly])
+
+    @classmethod
+    def _extract_layer_cs(cls, lyr: Dict[str, Any], image_cache: Dict[str, Any]) -> Optional[Any]:
+        lt = str(lyr.get("type", ""))
+        lw = max(4.0, float(lyr.get("w", 20.0)))
+        lh = max(4.0, float(lyr.get("h", 20.0)))
+        if lt == "image":
+            rgba = image_cache.get(str(lyr.get("img_id", "")))
+            if rgba is None:
+                return None
+            lmap, _ = quantize_rgba_smooth(
+                rgba,
+                n_colors=max(1, int(lyr.get("img_colors", 4))),
+                remove_bg=bool(lyr.get("img_rembg", True)),
+                bg_tol=float(lyr.get("img_bgtol", 18.0)),
+            )
+            mk = (lmap >= 0)
+            if not np.any(mk):
+                return None
+            ys_fg, xs_fg = np.where(mk)
+            r0, r1 = int(ys_fg.min()), int(ys_fg.max()) + 1
+            c0, c1 = int(xs_fg.min()), int(xs_fg.max()) + 1
+            mk_crop = mk[r0:r1, c0:c1]
+            ch, cw = mk_crop.shape
+            px = min(lw / max(1, cw), lh / max(1, ch))
+            polys = SmoothVectorizer.extract_polygons(mk_crop, px_mm=px, smooth_iters=2)
+            if not polys:
+                return None
+            xs = [p[0] for pl in polys for p in pl]
+            ys = [p[1] for pl in polys for p in pl]
+            cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+            cs = m3d.CrossSection([[(x - cx, y - cy) for (x, y) in pl] for pl in polys])
+            return cs if not cs.is_empty() else None
+        if lt == "icon":
+            ic_key = str(lyr.get("icon", "star"))
+            mask = None
+            if ic_key == "custom" and lyr.get("mask_b64"):
+                try:
+                    mask = CustomizerV3Engine._decode_mask_b64(lyr["mask_b64"], int(lyr.get("mask_w", 0)), int(lyr.get("mask_h", 0)))
+                except Exception:
+                    mask = None
+            if mask is None or not np.any(mask):
+                grid = BUILTIN_ICONS_9X9.get(ic_key, BUILTIN_ICONS_9X9["star"])
+                mask = np.array([[c == "1" for c in r] for r in grid], dtype=bool)
+            mh, mw = mask.shape
+            px = min(lw / max(1.0, float(mw)), lh / max(1.0, float(mh)))
+            polys = SmoothVectorizer.extract_polygons(mask, px, smooth_iters=2, simplify_mm=0.04)
+            if polys:
+                polys = SmoothVectorizer.transform_polys(polys, -mw * px * 0.5, -mh * px * 0.5, 0.0)
+                cs = m3d.CrossSection(polys)
+                return cs if not cs.is_empty() else None
+            return None
+        if lt == "shape":
+            nm = str(lyr.get("shape", "star")).lower()
+            shape_map = {
+                "heart": "heart", "star": "star", "circle": "circle", "rect": "rounded_rect",
+                "rounded_rect": "rounded_rect", "hexagon": "hexagon", "shield": "shield",
+                "pill": "pill", "arch": "arch", "cloud": "cloud",
+            }
+            sh = shape_map.get(nm, "rounded_rect")
+            p = SmoothVectorizer.make_shape_poly(sh, lw, lh, min(lw, lh) * 0.18)
+            if SmoothVectorizer._signed_area(p) < 0:
+                p = list(reversed(p))
+            cs = m3d.CrossSection([p])
+            return cs if not cs.is_empty() else None
+        return None
+
+    @classmethod
+    def _extra_artwork_parts_flat(
+        cls,
+        scene: Dict[str, Any],
+        image_cache: Dict[str, Any],
+        z_surface: float,
+        ox: float = 0.0,
+        oy: float = 0.0,
+    ) -> List[Tuple[str, Any, str]]:
+        """Extrude all visible image/icon/shape layers onto a flat horizontal surface at z_surface, preserving real multicolor palettes."""
+        out: List[Tuple[str, Any, str]] = []
+        for idx, lyr in enumerate(scene.get("layers", []) or []):
+            if lyr.get("hidden") or lyr.get("type") not in ("image", "icon", "shape"):
+                continue
+            col_pairs = cls._extract_layer_colored_cs(lyr, image_cache)
+            if not col_pairs:
+                continue
+            lx = float(lyr.get("x", 0.0)) + ox
+            ly = float(lyr.get("y", 0.0)) + oy
+            lrot = float(lyr.get("rot", 0.0))
+            lzh = max(0.4, min(4.0, float(lyr.get("z_h", 0.8))))
+            for ci, (cs_c, hex_c) in enumerate(col_pairs):
+                if abs(lrot) > 0.05:
+                    cs_c = cs_c.rotate(-lrot)
+                mf = m3d.Manifold.extrude(cs_c, lzh + 0.3).translate([lx, ly, z_surface - 0.3])
+                out.append((f"Extra_Art_{idx+1}_{ci+1}", mf, hex_c))
+        return out
+
+    @classmethod
+    def _add_top_loop(cls, body_mf: Any, cx: float, cy: float, z0: float, od: float = 10.6, id_mm: float = 4.8, h: float = 3.2) -> Any:
+        outer = cls._m_cyl(od * 0.5, od * 0.5, h, 36, cx, cy, z0)
+        inner = cls._m_cyl(id_mm * 0.5, id_mm * 0.5, h + 4.0, 28, cx, cy, z0 - 2.0)
+        return (body_mf + outer) - inner
+
+    @staticmethod
+    def _pack_parts(items: Sequence[Tuple[str, Any, str]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+        parts: List[Dict[str, Any]] = []
+        pal: List[str] = []
+        for name, mf, hx in items:
+            if mf is None or mf.is_empty():
+                continue
+            md = MeshData.from_manifold(mf)
+            if len(md.tris) == 0:
+                continue
+            hxu = str(hx).upper()
+            parts.append({"name": name, "mesh": md, "hex": hxu})
+            if hxu not in pal:
+                pal.append(hxu)
+        return parts, pal
+
+    # 1. CONCENTRIC PASSTHROUGH FIDGET KEYCHAIN (NO-AMS or AMS, 45° double-taper telescoping rings)
+    @staticmethod
+    def _shp_to_cs(geom: Any) -> Any:
+        if geom is None or getattr(geom, "is_empty", True):
+            return m3d.CrossSection()
+        gt = getattr(geom, "geom_type", "")
+        polys_in = [geom] if gt == "Polygon" else (list(geom.geoms) if gt in ("MultiPolygon", "GeometryCollection") else [])
+        rings: List[List[Pt2]] = []
+        for g in polys_in:
+            if getattr(g, "geom_type", "") != "Polygon" or g.is_empty:
+                continue
+            ext = [(float(x), float(y)) for (x, y) in list(g.exterior.coords)[:-1]]
+            if len(ext) < 3:
+                continue
+            if SmoothVectorizer._signed_area(ext) < 0:
+                ext = list(reversed(ext))
+            rings.append(ext)
+            for hole in g.interiors:
+                hpts = [(float(x), float(y)) for (x, y) in list(hole.coords)[:-1]]
+                if len(hpts) < 3:
+                    continue
+                if SmoothVectorizer._signed_area(hpts) > 0:
+                    hpts = list(reversed(hpts))
+                rings.append(hpts)
+        if not rings:
+            return m3d.CrossSection()
+        return m3d.CrossSection(rings)
+
+    @classmethod
+    def build_concentric_fidget(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#F97316")).upper()
+        acc_col = str(base.get("accent_color", "#FDE047")).upper()
+        size = max(38.0, min(90.0, float(base.get("w", 56.0))))
+        h_mm = max(6.0, min(16.0, float(base.get("t", 10.0))))
+        n_rings = max(4, min(7, int(base.get("fidget_rings", 6))))
+        gap = max(0.32, min(0.65, float(base.get("clearance", 0.44))))
+        fshape = str(base.get("fidget_shape", "cat")).lower()
+
+        from shapely.affinity import scale as _shp_scale  # type: ignore
+
+        def _make_cat_core(sc: float = 1.0) -> Any:
+            t_arr = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+            head = _shp_geom.Polygon([(10.6 * sc * math.cos(a), (-1.2 + 8.0 * math.sin(a)) * sc) for a in t_arr])
+            ears = []
+            for sign in (-1.0, 1.0):
+                epts = [
+                    (sign * 3.0 * sc, 5.4 * sc),
+                    (sign * 10.4 * sc, -0.8 * sc),
+                    (sign * 8.4 * sc, 10.6 * sc),
+                ]
+                ears.append(_shp_geom.Polygon(epts).buffer(1.45 * sc, join_style=1, quad_segs=14))
+            cat = _shp_unary_union([head] + ears)
+            return cat.buffer(1.2 * sc, join_style=1, quad_segs=16).buffer(-1.2 * sc, join_style=1, quad_segs=16)
+
+        def _make_paw_core(sc: float = 1.0) -> Any:
+            pts = []
+            for i in range(120):
+                a = 2.0 * math.pi * i / 120.0
+                r = (9.2 + 1.55 * math.cos(5.0 * (a - math.pi * 0.5))) * sc
+                pts.append((r * math.cos(a), r * math.sin(a)))
+            return _shp_geom.Polygon(pts)
+
+        # Ring geometry grows OUTWARD from a crisp inner core so ears/lobes/points stay sharp on EVERY ring
+        ring_w = max(1.85, (size * 0.25) / max(1, n_rings - 1))
+        step = ring_w + gap
+        outer_expand = (n_rings - 1) * step
+        target_core_w = max(16.0, size - 2.0 * outer_expand)
+
+        if fshape == "cat":
+            raw = _make_cat_core(1.0)
+            rb = raw.bounds
+            core_sc = target_core_w / max(1e-3, rb[2] - rb[0])
+            core_shp = _make_cat_core(core_sc)
+        elif fshape == "paw":
+            raw = _make_paw_core(1.0)
+            rb = raw.bounds
+            core_sc = target_core_w / max(1e-3, rb[2] - rb[0])
+            core_shp = _make_paw_core(core_sc)
+        elif fshape == "custom_art":
+            cs_art = cls._build_icon_or_image_cs(scene, image_cache, target_size=target_core_w)
+            polys_art = cs_art.to_polygons() if (cs_art is not None and not cs_art.is_empty()) else []
+            if polys_art:
+                shps = [_shp_geom.Polygon(p).buffer(0) for p in polys_art if len(p) >= 3]
+                core_shp = _shp_unary_union(shps).buffer(1.0, join_style=1, quad_segs=14)
+            else:
+                core_shp = _shp_geom.Polygon(SmoothVectorizer.heart_poly(target_core_w, target_core_w)).buffer(0)
+            core_sc = target_core_w / 21.0
+        elif fshape == "heart":
+            hpts = []
+            for i in range(120):
+                tt = 2.0 * math.pi * i / 120.0
+                hx = 16.0 * (math.sin(tt) ** 3)
+                hy = 13.0 * math.cos(tt) - 5.0 * math.cos(2.0 * tt) - 2.0 * math.cos(3.0 * tt) - math.cos(4.0 * tt)
+                hpts.append((hx, hy))
+            raw = _shp_geom.Polygon(hpts).buffer(0)
+            cx0, cy0 = float(raw.centroid.x), float(raw.centroid.y)
+            raw = _shp_geom.Polygon([(x - cx0, y - cy0) for x, y in raw.exterior.coords])
+            rb = raw.bounds
+            core_sc = target_core_w / max(1e-3, rb[2] - rb[0])
+            core_shp = _shp_geom.Polygon([(x * core_sc, y * core_sc) for x, y in raw.exterior.coords]).buffer(1.1, join_style=1, quad_segs=16).buffer(-1.1, join_style=1, quad_segs=16)
+        else:
+            sh = fshape if fshape in ("star", "hexagon", "circle", "cloud") else "star"
+            p = SmoothVectorizer.make_shape_poly(sh, target_core_w, target_core_w, target_core_w * 0.16)
+            core_shp = _shp_geom.Polygon(p).buffer(0).buffer(0.9, join_style=1, quad_segs=14).buffer(-0.9, join_style=1, quad_segs=14)
+            core_sc = target_core_w / 21.0
+
+        b0 = core_shp.bounds
+        rad0 = 0.25 * ((b0[2] - b0[0]) + (b0[3] - b0[1]))
+
+        def _ring_outer_shp(d: float) -> Any:
+            if abs(d) < 1e-6:
+                return core_shp
+            if fshape == "cat":
+                # 62% radial scale around (0, -2.5) + 38% outward round buffer:
+                # preserves iconic pointed-rounded cat ears AND keeps sturdy forehead rings between ears
+                s = (rad0 + d * 0.62) / max(1e-3, rad0)
+                p = _shp_scale(core_shp, xfact=s, yfact=s, origin=(0.0, -2.5))
+                return p.buffer(d * 0.38, join_style=1, quad_segs=16)
+            if fshape == "paw":
+                s = (rad0 + d) / max(1e-3, rad0)
+                return _shp_scale(core_shp, xfact=s, yfact=s, origin=(0.0, 0.0))
+            # Heart, Star, Hexagon, Custom Art: pure uniform Euclidean outward buffer guarantees
+            # exact uniform wall thickness & exact clearance gap 360° around (zero cleft pinching!)
+            return core_shp.buffer(d, join_style=1, quad_segs=18)
+
+        half_h = h_mm * 0.5
+        # Single shared s_end across ALL rings & cavities guarantees strictly parallel telescoping walls
+        # and >= 0.93 * gap clearance at EVERY Z height (zero grazing, zero slivers, 100% captive!)
+        shared_taper = min(ring_w * 0.36, half_h * 0.46)
+        s_end = max(0.89, min(0.955, 1.0 - shared_taper / max(12.0, size * 0.45)))
+        inv_s = 1.0 / s_end
+
+        def _clean_shp(g: Any) -> Any:
+            if g is None or getattr(g, "is_empty", True):
+                return g
+            try:
+                return g.simplify(0.06, preserve_topology=True).buffer(0)
+            except Exception:
+                return g
+
+        def _smooth_double_cone(shp_2d: Any, z_pad: float = 0.0) -> Optional[Any]:
+            """Direct 2D->3D laser-smooth 2-half double-cone frustum (zero 3D boolean slivers, zero stair steps)."""
+            shp_c = _clean_shp(shp_2d)
+            cs_mid = cls._shp_to_cs(shp_c)
+            if cs_mid.is_empty():
+                return None
+            shp_end = _shp_scale(shp_c, xfact=s_end, yfact=s_end, origin=(0.0, 0.0))
+            cs_end = cls._shp_to_cs(shp_end)
+            if cs_end.is_empty():
+                return m3d.Manifold.extrude(cs_mid, h_mm + 2.0 * z_pad).translate([0.0, 0.0, -z_pad])
+            bot = m3d.Manifold.extrude(cs_end, half_h + z_pad + 0.02, 0, 0.0, (inv_s, inv_s)).translate([0.0, 0.0, -z_pad])
+            top = m3d.Manifold.extrude(cs_mid, half_h + z_pad, 0, 0.0, (s_end, s_end)).translate([0.0, 0.0, half_h])
+            return bot + top
+
+        # Build face cutout for innermost core (cat eyes + inverted triangle nose; paw main pad + 4 toe beans)
+        face_cut_shp = None
+        if fshape == "cat":
+            eye_l = _shp_geom.Point(-3.3 * core_sc, -0.3 * core_sc).buffer(1.4 * core_sc, quad_segs=14)
+            eye_r = _shp_geom.Point( 3.3 * core_sc, -0.3 * core_sc).buffer(1.4 * core_sc, quad_segs=14)
+            nose = _shp_geom.Polygon([
+                (-1.35 * core_sc, -1.9 * core_sc),
+                ( 1.35 * core_sc, -1.9 * core_sc),
+                ( 0.0, -3.5 * core_sc),
+            ]).buffer(0.32 * core_sc, join_style=1, quad_segs=8)
+            face_cut_shp = _clean_shp(_shp_unary_union([eye_l, eye_r, nose]))
+        elif fshape == "paw":
+            pad = _shp_unary_union([
+                _shp_geom.Point(0.0, -2.5 * core_sc).buffer(2.4 * core_sc, quad_segs=14),
+                _shp_geom.Point(-1.7 * core_sc, -3.3 * core_sc).buffer(1.6 * core_sc, quad_segs=10),
+                _shp_geom.Point( 1.7 * core_sc, -3.3 * core_sc).buffer(1.6 * core_sc, quad_segs=10),
+            ])
+            beans = [
+                _shp_geom.Point(-4.5 * core_sc, 1.2 * core_sc).buffer(1.2 * core_sc, quad_segs=10),
+                _shp_geom.Point(-1.65 * core_sc, 3.2 * core_sc).buffer(1.25 * core_sc, quad_segs=10),
+                _shp_geom.Point( 1.65 * core_sc, 3.2 * core_sc).buffer(1.25 * core_sc, quad_segs=10),
+                _shp_geom.Point( 4.5 * core_sc, 1.2 * core_sc).buffer(1.2 * core_sc, quad_segs=10),
+            ]
+            face_cut_shp = _clean_shp(_shp_unary_union([pad] + beans))
+
+        rings_even: List[Any] = []
+        rings_odd: List[Any] = []
+        for idx in range(n_rings):
+            ro_shp = _clean_shp(_ring_outer_shp(idx * step))
+            ri_shp = None if idx == 0 else _clean_shp(_ring_outer_shp((idx - 1) * step).buffer(gap, join_style=1, quad_segs=14))
+            is_outermost = (idx == n_rings - 1)
+
+            if is_outermost:
+                # Outermost ring: 100% SMOOTH STRAIGHT VERTICAL outer wall + cleanly integrated keychain loop!
+                ray = _shp_geom.LineString([(0.0, 0.0), (0.0, 120.0)])
+                inter = ro_shp.exterior.intersection(ray) if hasattr(ro_shp, "exterior") else None
+                if inter is not None and not inter.is_empty:
+                    top_y0 = float(inter.y) if inter.geom_type == "Point" else float(inter.bounds[3])
+                else:
+                    top_y0 = float(ro_shp.bounds[3])
+                tab_c = _shp_geom.Point(0.0, top_y0 + 3.8).buffer(4.3, quad_segs=18)
+                neck = _shp_geom.Polygon([(-4.3, top_y0 - 2.2), (4.3, top_y0 - 2.2), (4.3, top_y0 + 3.8), (-4.3, top_y0 + 3.8)])
+                extra_tab = _shp_unary_union([tab_c, neck])
+                if ri_shp is not None and not ri_shp.is_empty:
+                    extra_tab = extra_tab.difference(ri_shp.buffer(0.05, join_style=1, quad_segs=12))
+                loop_hole = _shp_geom.Point(0.0, top_y0 + 4.0).buffer(2.15, quad_segs=14)
+                outer_with_tab = _clean_shp(_shp_unary_union([ro_shp, extra_tab]).difference(loop_hole))
+                cs_out = cls._shp_to_cs(outer_with_tab)
+                rmf = m3d.Manifold.extrude(cs_out, h_mm) if not cs_out.is_empty() else None
+                if rmf is not None and ri_shp is not None and not ri_shp.is_empty:
+                    cav = _smooth_double_cone(ri_shp, z_pad=0.3)
+                    if cav is not None:
+                        rmf = rmf - cav
+            else:
+                # Inner rings: subtract inner hole in 2D FIRST, then extrude ring directly in 2D->3D (ZERO 3D boolean slivers!)
+                ring_2d = ro_shp if (ri_shp is None or ri_shp.is_empty) else ro_shp.difference(ri_shp)
+                rmf = _smooth_double_cone(ring_2d, z_pad=0.0)
+                if rmf is not None and idx == 0 and face_cut_shp is not None:
+                    cs_fc = cls._shp_to_cs(face_cut_shp)
+                    if not cs_fc.is_empty():
+                        rmf = rmf - m3d.Manifold.extrude(cs_fc, h_mm + 2.0).translate([0.0, 0.0, -1.0])
+
+            if rmf is not None and not rmf.is_empty():
+                if idx % 2 == 0 or not bool(base.get("multicolor_rings", False)):
+                    rings_even.append(rmf)
+                else:
+                    rings_odd.append(rmf)
+
+        mf_main = CustomizerV3Engine._union_mf(rings_even) if rings_even else None
+        mf_acc = CustomizerV3Engine._union_mf(rings_odd) if rings_odd else None
+        parts, pal = cls._pack_parts([("Fidget_Rings_Main", mf_main, b_col), ("Fidget_Rings_Accent", mf_acc, acc_col)])
+        return parts, pal, {"fidget_rings": n_rings}
+
+    # 2. CUSTOM NAME PEN HOLDER / DESK ORGANIZER (Sleek tapered organizer + huge bold 3D name fused on front)
+    @classmethod
+    def build_pen_holder(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#F472B6")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        w = max(90.0, min(200.0, float(base.get("w", 148.0))))
+        d = max(40.0, min(85.0, float(base.get("h", 54.0))))
+        ht = max(50.0, min(110.0, float(base.get("box_depth", 72.0))))
+        slots = max(2, min(5, int(base.get("slots", 3))))
+        wall = max(2.2, min(4.5, float(base.get("wall", 2.8))))
+        floor_t = 3.0
+
+        # Laser-smooth single-frustum modern taper (zero stair steps!)
+        taper_x = 0.93
+        taper_y = 0.92
+        op = SmoothVectorizer.rounded_rect_poly(w, d, 8.0)
+        if SmoothVectorizer._signed_area(op) < 0:
+            op = list(reversed(op))
+        ip = SmoothVectorizer.rounded_rect_poly(w - 2.0 * wall, d - 2.0 * wall, max(2.0, 8.0 - wall))
+        if SmoothVectorizer._signed_area(ip) < 0:
+            ip = list(reversed(ip))
+        outer_mf = m3d.Manifold.extrude(m3d.CrossSection([op]), ht, 0, 0.0, (taper_x, taper_y))
+        inner_mf = m3d.Manifold.extrude(m3d.CrossSection([ip]), ht - floor_t + 1.0, 0, 0.0, (taper_x, taper_y)).translate([0.0, 0.0, floor_t])
+        body = outer_mf - inner_mf
+
+        # Internal dividers
+        divs = [body]
+        inner_w = w * taper_x - 2.0 * wall
+        for i in range(1, slots):
+            dx = -inner_w * 0.5 + (inner_w * i / slots)
+            divs.append(cls._m_box(wall * 0.85, d * taper_y - 2.0 * wall + 0.8, ht - floor_t - 4.0, dx, 0.0, floor_t))
+        organizer_mf = CustomizerV3Engine._union_mf(divs)
+
+        # HUGE bold 3D bubbly Name fused cleanly onto front face (-Y), 1:1 with 3D surface gizmo (x/y/w/h/rot/z_h)!
+        t_lyrs = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text"]
+        t0 = t_lyrs[0] if t_lyrs else {}
+        tw_req = max(18.0, min(w * 0.90, float(t0.get("w", w * 0.84))))
+        th_req = max(8.0, min(ht * 0.72, float(t0.get("h", ht * 0.52))))
+        t_protrude = max(1.2, min(8.0, float(t0.get("z_h", 2.8))))
+        t_embed = 2.4
+        tx_off = max(-w * 0.44, min(w * 0.44, float(t0.get("x", 0.0))))
+        ty_off = float(t0.get("y", 0.0))
+        t_rot_deg = float(t0.get("rot", 0.0))
+        t_cs = cls._build_text_cs(txt, target_w=tw_req, target_h=th_req, scene=scene, font_cache=font_cache)
+        name_mf = None
+        if t_cs is not None and not t_cs.is_empty():
+            t_cs_b = SmoothVectorizer.cs_offset(t_cs, 0.75)
+            if not t_cs_b.is_empty():
+                t_cs = t_cs_b
+            if abs(t_rot_deg) > 0.05:
+                t_cs = t_cs.rotate(-t_rot_deg)
+            name_raw = m3d.Manifold.extrude(t_cs, t_embed + t_protrude)
+            name_rot = name_raw.rotate([90.0, 0.0, 0.0])
+            nb = name_rot.bounding_box()
+            ny_max = float(nb[4])
+            nz_mid = 0.5 * (float(nb[2]) + float(nb[5]))
+            nx_mid = 0.5 * (float(nb[0]) + float(nb[3]))
+            lz_t = max(5.0, min(ht - 5.0, ht * 0.50 + ty_off))
+            front_y_t = -d * 0.5 * (1.0 - (1.0 - taper_y) * (lz_t / max(1.0, ht)))
+            name_mf = name_rot.translate([tx_off - nx_mid, front_y_t - ny_max + t_embed, lz_t - nz_mid])
+
+        items_ph: List[Tuple[str, Any, str]] = [("Pen_Holder_Body", organizer_mf, b_col), ("Pen_Holder_Name_3D", name_mf, txt_col)]
+        for idx_a, lyr in enumerate(scene.get("layers", []) or []):
+            if lyr.get("hidden"):
+                continue
+            ltype = lyr.get("type", "")
+            if ltype == "text" and lyr is t0:
+                continue
+            if ltype not in ("image", "icon", "shape", "text"):
+                continue
+            if ltype == "text":
+                acs = cls._build_text_cs(str(lyr.get("text", "TEXT")), target_w=max(10.0, float(lyr.get("w", 40.0))), target_h=max(6.0, float(lyr.get("h", 14.0))), scene={"base": base, "layers": [lyr]}, font_cache=font_cache)
+                col_pairs = [(acs, str(lyr.get("color", "#FDE047")).upper())] if (acs is not None and not acs.is_empty()) else []
+            else:
+                col_pairs = cls._extract_layer_colored_cs(lyr, image_cache)
+            if not col_pairs:
+                continue
+            a_rot_deg = float(lyr.get("rot", 0.0))
+            raw_zh = float(lyr.get("z_h", 0.8))
+            a_protrude = max(3.6, t_protrude + 0.6) if raw_zh <= 1.2 else max(1.2, min(8.0, raw_zh))
+            a_embed = 2.4
+            lx = max(-w * 0.44, min(w * 0.44, float(lyr.get("x", 0.0))))
+            lz = max(5.0, min(ht - 5.0, ht * 0.50 + float(lyr.get("y", 0.0))))
+            front_y_a = -d * 0.5 * (1.0 - (1.0 - taper_y) * (lz / max(1.0, ht)))
+            for ci_p, (cs_p, hex_p) in enumerate(col_pairs):
+                if abs(a_rot_deg) > 0.05:
+                    cs_p = cs_p.rotate(-a_rot_deg)
+                amf = m3d.Manifold.extrude(cs_p, a_embed + a_protrude).rotate([90.0, 0.0, 0.0])
+                amf = amf.translate([lx, front_y_a + a_embed, lz])
+                items_ph.append((f"Pen_Holder_Art_{idx_a+1}_{ci_p+1}", amf, hex_p))
+        parts, pal = cls._pack_parts(items_ph)
+        return parts, pal, {"slots": slots}
+
+    # 3. PRINT-IN-PLACE SLIDING TILE PUZZLE (3x3 / 3x4 / 4x4)
+    @classmethod
+    def build_sliding_puzzle(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#FACC15")).upper()
+        tile_col = str(base.get("accent_color", "#F8FAFC")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        cols = max(3, min(4, int(base.get("puzzle_cols", 3))))
+        rows = max(3, min(4, int(base.get("puzzle_rows", 4))))
+        tile_sz = max(16.0, min(28.0, float(base.get("tile_sz", 21.0))))
+        gap = max(0.30, min(0.55, float(base.get("clearance", 0.38))))
+        border = 5.5
+        ft = 6.4
+
+        grid_w = cols * tile_sz
+        grid_h = rows * tile_sz
+        fw = grid_w + 2.0 * border
+        fh = grid_h + 2.0 * border + 10.0  # top header strip
+
+        # Outer frame with captive stepped floor lip so tiles slide without falling out
+        outer_mf = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(fw, fh, 5.0), 0.0, ft)
+        cavity_y = -5.0
+        pocket_top = cls._m_box(grid_w + gap * 2.0, grid_h + gap * 2.0, ft, 0.0, cavity_y, 1.6)
+        pocket_mid = cls._m_box(grid_w + 2.4, grid_h + 2.4, 2.2, 0.0, cavity_y, 1.8)
+        frame_mf = outer_mf - (pocket_top + pocket_mid)
+
+        # Raised header text on top banner — 1:1 with 3D gizmo (x/y/w/h/rot/z_h/color)!
+        t_lyrs = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text"]
+        t0 = t_lyrs[0] if t_lyrs else {}
+        hdr_w = max(12.0, min(fw * 0.92, float(t0.get("w", fw * 0.72))))
+        hdr_h = max(4.0, min(18.0, float(t0.get("h", 8.0))))
+        hdr_x = max(-fw * 0.45, min(fw * 0.45, float(t0.get("x", 0.0))))
+        hdr_y = max(-fh * 0.48, min(fh * 0.48, float(t0.get("y", fh * 0.5 - 7.5))))
+        hdr_zh = max(0.4, min(3.0, float(t0.get("z_h", 0.8))))
+        hdr_rot = float(t0.get("rot", 0.0))
+        hdr_col = str(t0.get("color", txt_col)).upper()
+        hdr_cs = cls._build_text_cs(txt, target_w=hdr_w, target_h=hdr_h, scene=scene, font_cache=font_cache)
+        hdr_mf = None
+        if hdr_cs is not None and not hdr_cs.is_empty():
+            if abs(hdr_rot) > 0.05:
+                hdr_cs = hdr_cs.rotate(-hdr_rot)
+            hdr_mf = m3d.Manifold.extrude(hdr_cs, hdr_zh).translate([hdr_x, hdr_y, ft])
+
+        # Build movable tiles & their clip rectangles in world XY
+        tiles_list: List[Any] = []
+        tile_clips: List[Tuple[int, float, float, float, Any]] = []
+        idx_num = 1
+        for r in range(rows):
+            for c in range(cols):
+                if r == 0 and c == cols - 1:
+                    continue  # empty sliding space
+                tx = -grid_w * 0.5 + (c + 0.5) * tile_sz
+                ty = cavity_y + grid_h * 0.5 - (r + 0.5) * tile_sz
+                tw = tile_sz - gap * 2.0
+                t_body = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(tw, tw, 2.2), 1.8, ft - 0.2).translate([tx, ty, 0.0])
+                tiles_list.append(t_body)
+                clip_rect = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(tw - 1.4, tw - 1.4, 1.2)]).translate([tx, ty])
+                tile_clips.append((idx_num, tx, ty, tw, clip_rect))
+                idx_num += 1
+
+        # Slice ALL visible image / icon / shape layers cleanly onto tiles preserving REAL multi-color palettes & 1:1 x/y/w/h/rot!
+        color_buckets: Dict[str, List[Any]] = {}
+        has_any_art = False
+        for lyr in (scene.get("layers", []) or []):
+            if lyr.get("hidden") or lyr.get("type") not in ("image", "icon", "shape"):
+                continue
+            col_pairs = cls._extract_layer_colored_cs(lyr, image_cache)
+            if not col_pairs:
+                continue
+            has_any_art = True
+            lx = float(lyr.get("x", 0.0))
+            ly = float(lyr.get("y", cavity_y))
+            lrot = float(lyr.get("rot", 0.0))
+            lzh = max(0.4, min(2.4, float(lyr.get("z_h", 0.6))))
+            for cs_c, hex_c in col_pairs:
+                if abs(lrot) > 0.05:
+                    cs_c = cs_c.rotate(-lrot)
+                cs_w = cs_c.translate([lx, ly])
+                for _, _, _, _, clip_rect in tile_clips:
+                    sub_art = cs_w ^ clip_rect
+                    if not sub_art.is_empty():
+                        color_buckets.setdefault(hex_c, []).append(
+                            m3d.Manifold.extrude(sub_art, lzh).translate([0.0, 0.0, ft - 0.2])
+                        )
+
+        if not has_any_art:
+            # Classic numbered tiles fallback (1..11)
+            for num_i, tx, ty, tw, _ in tile_clips:
+                ncs = cls._build_text_cs(str(num_i), target_w=tw * 0.55, target_h=tw * 0.55, scene=scene, font_cache=font_cache)
+                if ncs is not None and not ncs.is_empty():
+                    color_buckets.setdefault(hdr_col, []).append(
+                        m3d.Manifold.extrude(ncs, 0.6).translate([tx, ty, ft - 0.2])
+                    )
+
+        tiles_mf = CustomizerV3Engine._union_mf(tiles_list) if tiles_list else None
+        items_sp: List[Tuple[str, Any, str]] = [
+            ("Puzzle_Frame", frame_mf, b_col),
+            ("Puzzle_Tiles", tiles_mf, tile_col),
+        ]
+        if hdr_mf is not None:
+            items_sp.append(("Puzzle_Header", hdr_mf, hdr_col))
+        for ci_b, (hex_c, mfs_c) in enumerate(color_buckets.items()):
+            u_mf = CustomizerV3Engine._union_mf(mfs_c)
+            if u_mf is not None:
+                items_sp.append((f"Puzzle_Art_{ci_b+1}", u_mf, hex_c))
+
+        parts, pal = cls._pack_parts(items_sp)
+        return parts, pal, {"grid": f"{cols}x{rows}"}
+
+    # 4. TUMBLER NAMEPLATE (STANLEY / QUENCHER 30oz & 40oz) + STRAW TOPPER
+    @classmethod
+    def build_tumbler_tag(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#EC4899")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        # Verified specs: 40oz = 82x35mm, 30oz = 74x32mm, 11mm nameplate straw cutout (10mm straw)
+        sz_mode = str(base.get("tumbler_size", "40oz")).lower()
+        pw = float(base.get("w", 82.0 if sz_mode == "40oz" else 74.0))
+        ph = float(base.get("h", 35.0 if sz_mode == "40oz" else 32.0))
+        pt = max(1.6, min(4.5, float(base.get("t", 2.4))))
+        straw_d = max(7.0, min(14.0, float(base.get("straw_d", 10.6))))
+        topper_shape = str(base.get("topper_shape", "heart")).lower()
+
+        # Nameplate with center-top straw cutout (straw_d + 0.4mm = 11.0mm clearance around 10mm straw + lid gasket)
+        plate = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, ph * 0.42), 0.0, pt)
+        plate_hole_r = (straw_d + 0.4) * 0.5
+        straw_cut = cls._m_cyl(plate_hole_r, plate_hole_r, pt + 2.0, 40, 0.0, ph * 0.22, -1.0)
+        plate = plate - straw_cut
+
+        # Text positioned cleanly on nameplate, respecting x/y/w/h/rot/z_h 1:1
+        t_lyrs = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text" and str(l.get("text", "")).strip()]
+        t_mf = None
+        if t_lyrs:
+            t0 = t_lyrs[0]
+            tw_req = max(14.0, min(pw * 0.88, float(t0.get("w", pw * 0.78))))
+            th_req = max(5.0, min(ph * 0.65, float(t0.get("h", ph * 0.38))))
+            tx_off = max(-pw * 0.42, min(pw * 0.42, float(t0.get("x", 0.0))))
+            ty_off = max(-ph * 0.42, min(ph * 0.42, float(t0.get("y", -ph * 0.18))))
+            t_zh = max(0.4, min(3.0, float(t0.get("z_h", 1.0))))
+            t_rot = float(t0.get("rot", 0.0))
+            txt_col = str(t0.get("color", txt_col)).upper()
+            t_cs = cls._build_text_cs(str(t0.get("text", "")), target_w=tw_req, target_h=th_req, scene=scene, font_cache=font_cache)
+            if t_cs is not None and not t_cs.is_empty():
+                if abs(t_rot) > 0.05:
+                    t_cs = t_cs.rotate(-t_rot)
+                t_mf = m3d.Manifold.extrude(t_cs, t_zh).translate([tx_off, ty_off, pt])
+
+        # Optional Matching Slip-On Straw Topper placed cleanly beside the nameplate (+X)
+        # Inner bore = straw_d (snug slip-on fit for 10mm straw); outer sleeve = straw_d + 3.6mm (1.8mm wall)
+        body_mf = plate
+        if topper_shape != "none":
+            sx = pw * 0.5 + 22.0
+            st_outer = cls._m_cyl(straw_d * 0.5 + 1.8, straw_d * 0.5 + 1.8, 16.0, 40, sx, 0.0, 0.0)
+            st_inner = cls._m_cyl(straw_d * 0.5, straw_d * 0.5, 13.5, 36, sx, 0.0, -0.5)
+            cap_sz = max(20.0, straw_d + 11.4)
+            if topper_shape == "heart":
+                cap_poly = SmoothVectorizer.heart_poly(cap_sz, cap_sz)
+            elif topper_shape in ("star", "cloud", "hexagon", "circle", "shield"):
+                cap_poly = SmoothVectorizer.make_shape_poly(topper_shape, cap_sz, cap_sz, cap_sz * 0.18)
+            else:
+                cap_poly = SmoothVectorizer.heart_poly(cap_sz, cap_sz)
+            if SmoothVectorizer._signed_area(cap_poly) < 0:
+                cap_poly = list(reversed(cap_poly))
+            st_cap = cls._m_extrude_poly(cap_poly, 14.0, 17.5).translate([sx, 0.0, 0.0])
+            topper = (st_outer - st_inner) + st_cap
+            body_mf = plate + topper
+
+        parts, pal = cls._pack_parts([("Tumbler_Nameplate_&_Topper", body_mf, b_col), ("Tumbler_Name", t_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, pt))
+        return parts, pal, {"tumbler_size": sz_mode, "straw_d": straw_d, "topper_shape": topper_shape}
+
+    # 5. CLOG / CROC CHARM (Verified Ø5.8x3.5mm stem + Ø12.0mm locking button)
+    @classmethod
+    def build_clog_charm(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#0EA5E9")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        diam = max(20.0, min(38.0, float(base.get("w", 28.0))))
+        top_t = max(2.0, min(4.5, float(base.get("t", 2.6))))
+        stem_d = max(4.8, min(7.2, float(base.get("stem_d", 5.8))))
+        stem_h = max(2.5, min(5.0, float(base.get("stem_h", 3.5))))
+        btn_d = max(10.0, min(14.0, float(base.get("btn_d", 12.0))))
+        btn_h = 2.0
+
+        # Print upside-down or upright? Print button at z=0, stem z=2..5.5, charm face z=5.5..8.1 (with chamfered overhang)
+        btn = cls._m_cyl(btn_d * 0.5, btn_d * 0.5, btn_h, 36, 0.0, 0.0, 0.0)
+        stem = cls._m_cyl(stem_d * 0.5, stem_d * 0.5, stem_h + 0.6, 32, 0.0, 0.0, btn_h - 0.3)
+        cone = cls._m_cyl(stem_d * 0.5, diam * 0.42, 2.0, 36, 0.0, 0.0, btn_h + stem_h - 0.2)
+        z_top = btn_h + stem_h + 1.6
+        disc = cls._m_cyl(diam * 0.5, diam * 0.48, top_t, 48, 0.0, 0.0, z_top)
+        body = btn + stem + cone + disc
+
+        t_lyrs_cc = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text" and str(l.get("text", "")).strip()]
+        art_mf = None
+        if t_lyrs_cc:
+            t0_cc = t_lyrs_cc[0]
+            cw_req = max(6.0, min(diam * 0.92, float(t0_cc.get("w", diam * 0.72))))
+            ch_req = max(4.0, min(diam * 0.85, float(t0_cc.get("h", diam * 0.38))))
+            cx_off = max(-diam * 0.45, min(diam * 0.45, float(t0_cc.get("x", 0.0))))
+            cy_off = max(-diam * 0.45, min(diam * 0.45, float(t0_cc.get("y", 0.0))))
+            cz_h = max(0.4, min(3.0, float(t0_cc.get("z_h", 0.9))))
+            c_rot = float(t0_cc.get("rot", 0.0))
+            txt_col = str(t0_cc.get("color", txt_col)).upper()
+            t_cs = cls._build_text_cs(str(t0_cc.get("text", "")), target_w=cw_req, target_h=ch_req, scene=scene, font_cache=font_cache)
+            if t_cs is not None and not t_cs.is_empty():
+                if abs(c_rot) > 0.05:
+                    t_cs = t_cs.rotate(-c_rot)
+                art_mf = m3d.Manifold.extrude(t_cs, cz_h).translate([cx_off, cy_off, z_top + top_t])
+
+        parts, pal = cls._pack_parts([("Clog_Charm_Body", body, b_col), ("Clog_Charm_Art", art_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, z_top + top_t))
+        return parts, pal, {"stem_d": stem_d, "btn_d": btn_d}
+
+    # 6. SILENT SLIDE-ON PET COLLAR TAG (10-25mm strap width, zero jingle)
+    @classmethod
+    def build_pet_collar_slide(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#0F172A")).upper()
+        txt, sub, _, txt_col, sub_col, _ = cls._primary_text_and_icon(scene)
+        collar_w = max(10.0, min(28.0, float(base.get("collar_w", 20.0))))
+        pw = max(44.0, min(74.0, float(base.get("w", 54.0))))
+        ph = collar_w + 5.0
+        pt = max(2.4, min(4.2, float(base.get("t", 3.0))))
+        slot_h = max(2.8, min(5.5, float(base.get("strap_t", 3.6))))
+
+        # Base ID plate + twin rear pass-through collar bridges on left & right ends
+        plate = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, 6.0), 0.0, pt)
+        # Rear bridge loop built on bottom/back? Better: build plate at z = slot_h + 2.0? No, print flat!
+        # Print with bridges on top or hollow pass-through tunnel along X!
+        # A clean support-free horizontal pass-through tunnel: twin arched bridges on the left & right ends!
+        bridge_w = 8.0
+        bridge_z0 = 0.0
+        bridge_z1 = slot_h + 2.2
+        # Full flat-on-bed pass-through tunnel: bottom floor (1.8mm) + side walls + top faceplate -> 100% bed adhesion!
+        total_h = 1.8 + slot_h + pt
+        outer_block = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, 6.0), 0.0, total_h)
+        # Strap slides smoothly through along X (width = collar_w + 1.0 along Y, height = slot_h along Z)
+        strap_cut = cls._m_box(pw + 4.0, collar_w + 1.0, slot_h, 0.0, 0.0, 1.8)
+        body = outer_block - strap_cut
+
+        z_face = 1.8 + slot_h + pt
+        t_cs = cls._build_text_cs(txt, target_w=pw * 0.72, target_h=ph * 0.40, scene=scene, font_cache=font_cache)
+        t_mf = m3d.Manifold.extrude(t_cs, 0.9).translate([0.0, ph * 0.14 if sub else 0.0, z_face]) if (t_cs is not None and not t_cs.is_empty()) else None
+        s_mf = None
+        if sub:
+            s_cs = cls._build_text_cs(sub, target_w=pw * 0.68, target_h=ph * 0.24, scene=scene, font_cache=font_cache, layer_idx=1)
+            if s_cs is not None and not s_cs.is_empty():
+                s_mf = m3d.Manifold.extrude(s_cs, 0.9).translate([0.0, -ph * 0.22, z_face])
+
+        parts, pal = cls._pack_parts([("Collar_Tag_Body", body, b_col), ("Collar_Tag_Name", t_mf, txt_col), ("Collar_Tag_Phone", s_mf, sub_col)])
+        return parts, pal, {"collar_w": collar_w}
+
+    # 7. PRINT-IN-PLACE CARABINER NAME KEYCHAIN (Zero Metal Hardware)
+    @classmethod
+    def build_carabiner_keychain(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#10B981")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        w = max(62.0, min(105.0, float(base.get("w", 78.0))))
+        h = max(32.0, min(52.0, float(base.get("h", 40.0))))
+        t = max(4.2, min(8.0, float(base.get("t", 5.6))))
+
+        # 1. Sturdy C-frame body + wide bottom nameplate spine
+        outer = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(w, h, h * 0.46), 0.0, t)
+        inner = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(w - 16.0, h - 16.0, (h - 16.0) * 0.44), -0.5, t + 1.0)
+        spine = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(w * 0.68, 13.5, 5.0), 0.0, t).translate([0.0, -h * 0.5 + 6.75, 0.0])
+        c_frame = (outer - inner) + spine
+
+        # 2. Cut out the entire top gate bay so we can place a REAL slim 2.4mm compliant leaf-spring gate (flexes smoothly in PLA/PETG!)
+        gate_x0 = -w * 0.24
+        gate_x1 = w * 0.22
+        gate_y_top = h * 0.5
+        gate_bay = cls._m_box(gate_x1 - gate_x0, 14.0, t + 2.0, 0.5 * (gate_x0 + gate_x1), gate_y_top - 4.0, -1.0)
+        c_frame = c_frame - gate_bay
+
+        # 3. Real slim 2.4mm compliant spring gate firmly anchored 5mm into left shoulder, with 1.0mm PIP clearance gap from right nose
+        gate_len = (gate_x1 - gate_x0) - 0.9
+        gate_y_mid = gate_y_top - 3.6
+        leaf_gate = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(gate_len + 5.0, 2.4, 1.0), 0.0, t).translate([gate_x0 + gate_len * 0.5 - 2.5, gate_y_mid, 0.0])
+        catch_tip = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(4.2, 3.6, 1.1), 0.0, t).translate([gate_x1 - 2.8, gate_y_mid - 0.7, 0.0])
+        thumb_pad = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(8.0, 2.4, 1.0), 0.0, t).translate([0.5 * (gate_x0 + gate_x1) + 2.0, gate_y_mid + 1.1, 0.0])
+        gap_cut = cls._m_box(1.1, 10.0, t + 2.0, gate_x1 - 0.35, gate_y_mid - 0.4, -1.0)
+        body = (c_frame + leaf_gate + catch_tip + thumb_pad) - gap_cut
+
+        t_lyrs_cb = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text" and str(l.get("text", "")).strip()]
+        t_mf = None
+        if t_lyrs_cb:
+            t0_cb = t_lyrs_cb[0]
+            cw = max(12.0, min(w * 0.64, float(t0_cb.get("w", w * 0.56))))
+            ch = max(4.5, min(12.0, float(t0_cb.get("h", 9.0))))
+            cx = max(-w * 0.30, min(w * 0.30, float(t0_cb.get("x", 0.0))))
+            cy = max(-h * 0.45, min(-h * 0.5 + 11.0, float(t0_cb.get("y", -h * 0.5 + 6.75))))
+            cz = max(0.4, min(2.5, float(t0_cb.get("z_h", 1.0))))
+            crot = float(t0_cb.get("rot", 0.0))
+            txt_col = str(t0_cb.get("color", txt_col)).upper()
+            t_cs = cls._build_text_cs(str(t0_cb.get("text", "")), target_w=cw, target_h=ch, scene=scene, font_cache=font_cache)
+            if t_cs is not None and not t_cs.is_empty():
+                if abs(crot) > 0.05:
+                    t_cs = t_cs.rotate(-crot)
+                t_mf = m3d.Manifold.extrude(t_cs, cz).translate([cx, cy, t])
+
+        parts, pal = cls._pack_parts([("Carabiner_Body", body, b_col), ("Carabiner_Name", t_mf, txt_col)])
+        return parts, pal, {}
+
+    # 8. CORPORATE DESK PHONE STAND / DOCK (65° angle + cable slot + logo/QR)
+    @classmethod
+    def build_phone_stand(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#1E293B")).upper()
+        txt, _, _, txt_col, _, qr_txt = cls._primary_text_and_icon(scene)
+        w = max(62.0, min(110.0, float(base.get("w", 76.0))))
+        d = max(72.0, min(115.0, float(base.get("h", 86.0))))
+        bh = max(85.0, min(135.0, float(base.get("box_depth", 104.0))))
+        wall = 4.4
+
+        # Base footprint + angled backplate (65°) + front phone cradle lip + cable cutout
+        foot = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(w, d, 8.0), 0.0, wall)
+        back = cls._m_box(w, wall, bh, 0.0, 0.0, 0.0).rotate([-25.0, 0.0, 0.0]).translate([0.0, -d * 0.10, wall * 0.6])
+        # Rear triangular support rib
+        rib_l = cls._m_box(wall, d * 0.45, bh * 0.42, -w * 0.34, d * 0.18, wall * 0.5)
+        rib_r = cls._m_box(wall, d * 0.45, bh * 0.42, w * 0.34, d * 0.18, wall * 0.5)
+        # Front cradle ledge + lip
+        lip_base = cls._m_box(w, 16.0, wall, 0.0, -d * 0.36, wall * 0.5)
+        lip_stop = cls._m_box(w, wall, 13.0, 0.0, -d * 0.45, wall * 0.5)
+        # Charging cable pass-through notch in center of front lip
+        cable_slot = cls._m_box(18.0, 24.0, 22.0, 0.0, -d * 0.40, -1.0)
+        stand_mf = (foot + back + rib_l + rib_r + lip_base + lip_stop) - cable_slot
+        # Trim anything below z=0 for 100% flat bed adhesion
+        sb = stand_mf.bounding_box()
+        if sb[2] < -0.01:
+            clip_floor = cls._m_box(w + 60.0, d + 80.0, 40.0, 0.0, 0.0, -40.0)
+            stand_mf = stand_mf - clip_floor
+
+        # Raised name fused flush onto the 65° angled backplate (exact surface projection, respecting x/y/w/h/rot!)
+        t_lyrs_ps = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text"]
+        t0_ps = t_lyrs_ps[0] if t_lyrs_ps else {}
+        t_cs = cls._build_text_cs(txt, target_w=max(16.0, min(w * 0.85, float(t0_ps.get("w", w * 0.72)))), target_h=max(6.0, min(bh * 0.45, float(t0_ps.get("h", 15.0)))), scene=scene, font_cache=font_cache)
+        t_mf = None
+        if t_cs is not None and not t_cs.is_empty():
+            if abs(float(t0_ps.get("rot", 0.0))) > 0.05:
+                t_cs = t_cs.rotate(-float(t0_ps.get("rot", 0.0)))
+            s_along = max(18.0, min(bh - 10.0, bh * 0.62 + float(t0_ps.get("y", 0.0))))
+            ang = math.radians(25.0)
+            tx_ps = max(-w * 0.40, min(w * 0.40, float(t0_ps.get("x", 0.0))))
+            ty = -d * 0.10 + s_along * math.sin(ang) - (wall * 0.5 - 0.6) * math.cos(ang)
+            tz = wall * 0.6 + s_along * math.cos(ang) + (wall * 0.5 - 0.6) * math.sin(ang)
+            raw_t = m3d.Manifold.extrude(t_cs, max(1.4, min(5.0, float(t0_ps.get("z_h", 2.0))))).rotate([65.0, 0.0, 0.0]).translate([tx_ps, ty, tz])
+            t_mf = raw_t
+
+        items_ps: List[Tuple[str, Any, str]] = [("Phone_Stand_Body", stand_mf, b_col), ("Phone_Stand_Brand", t_mf, txt_col)]
+        ang_p = math.radians(25.0)
+        for idx_a, lyr in enumerate(scene.get("layers", []) or []):
+            if lyr.get("hidden") or lyr.get("type") not in ("image", "icon", "shape"):
+                continue
+            acs = cls._extract_layer_cs(lyr, image_cache)
+            if acs is None or acs.is_empty():
+                continue
+            s_al = max(24.0, min(bh - 14.0, bh * 0.42 + float(lyr.get("y", 0.0)) * 0.5))
+            ty_a = -d * 0.10 + s_al * math.sin(ang_p) - (wall * 0.5 - 0.6) * math.cos(ang_p)
+            tz_a = wall * 0.6 + s_al * math.cos(ang_p) + (wall * 0.5 - 0.6) * math.sin(ang_p)
+            lx_a = max(-w * 0.36, min(w * 0.36, float(lyr.get("x", 0.0))))
+            amf = m3d.Manifold.extrude(acs, 2.0).rotate([65.0, 0.0, 0.0]).translate([lx_a, ty_a, tz_a])
+            items_ps.append((f"Phone_Stand_Art_{idx_a+1}", amf, str(lyr.get("color", "#F59E0B")).upper()))
+        parts, pal = cls._pack_parts(items_ps)
+        return parts, pal, {}
+
+    # 9. PARAMETRIC LIP BALM HOLDER KEYCHAIN (14-24mm tube Ø)
+    @classmethod
+    def build_lip_balm_holder(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#EC4899")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        inner_d = max(14.0, min(24.0, float(base.get("tube_d", 16.2))))
+        wall = max(2.0, min(3.5, float(base.get("wall", 2.4))))
+        ht = max(40.0, min(68.0, float(base.get("box_depth", 52.0))))
+        outer_r = inner_d * 0.5 + wall
+
+        outer = cls._m_cyl(outer_r, outer_r, ht, 48, 0.0, 0.0, 0.0)
+        inner = cls._m_cyl(inner_d * 0.5, inner_d * 0.5, ht, 44, 0.0, 0.0, 2.4)
+        # Bottom thumb push-out hole
+        thumb_hole = cls._m_cyl(inner_d * 0.30, inner_d * 0.30, 5.0, 28, 0.0, 0.0, -1.0)
+        # Top keychain loop tab on +X side
+        tab_o = cls._m_cyl(5.2, 5.2, 5.5, 28, outer_r + 3.0, 0.0, ht - 7.0)
+        tab_i = cls._m_cyl(2.4, 2.4, 7.0, 24, outer_r + 3.0, 0.0, ht - 7.5)
+        # Flat front nameplate pad fused onto -Y wall for crisp readable vertical/horizontal name
+        pad = cls._m_box(outer_r * 1.15, 3.2, ht * 0.78, 0.0, -outer_r + 0.4, ht * 0.11)
+        body = (outer - inner - thumb_hole) + (tab_o - tab_i) + pad
+
+        t_cs = cls._build_text_cs(txt, target_w=ht * 0.64, target_h=outer_r * 0.78, scene=scene, font_cache=font_cache)
+        t_mf = None
+        if t_cs is not None and not t_cs.is_empty():
+            # Rotate +90° around Z (text runs along +Y), then +90° around X (text runs vertically along +Z, facing -Y front pad)
+            t_rot = m3d.Manifold.extrude(t_cs, 1.6).rotate([0.0, 0.0, 90.0]).rotate([90.0, 0.0, 0.0])
+            tb = t_rot.bounding_box()
+            t_mf = t_rot.translate([0.0, -outer_r - 1.2 - float(tb[4]) + 0.8, ht * 0.50 - 0.5 * (float(tb[2]) + float(tb[5]))])
+
+        parts, pal = cls._pack_parts([("Lip_Balm_Sleeve", body, b_col), ("Lip_Balm_Name", t_mf, txt_col)])
+        return parts, pal, {"inner_d": inner_d}
+
+    # 10. GARDEN & HERB PLANT STAKE
+    @classmethod
+    def build_garden_stake(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#16A34A")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        pw = max(48.0, min(110.0, float(base.get("w", 72.0))))
+        ph = max(24.0, min(46.0, float(base.get("h", 30.0))))
+        pt = max(2.2, min(4.5, float(base.get("t", 2.8))))
+        stake_len = max(65.0, min(130.0, float(base.get("stake_len", 88.0))))
+
+        # Top sign plaque + reinforced pointed ground stake
+        sign = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, 7.0), 0.0, pt).translate([0.0, stake_len * 0.45, 0.0])
+        spike_poly = [
+            (-5.5, stake_len * 0.45),
+            (5.5, stake_len * 0.45),
+            (4.2, -stake_len * 0.42),
+            (0.0, -stake_len * 0.58),
+            (-4.2, -stake_len * 0.42),
+        ]
+        spike = cls._m_extrude_poly(spike_poly, 0.0, pt)
+        rib = cls._m_box(2.4, stake_len * 0.80, pt + 1.4, 0.0, -stake_len * 0.05, 0.0)
+        body = sign + spike + rib
+
+        t_cs = cls._build_text_cs(txt, target_w=pw * 0.82, target_h=ph * 0.52, scene=scene, font_cache=font_cache)
+        t_mf = m3d.Manifold.extrude(t_cs, 1.0).translate([0.0, stake_len * 0.45, pt]) if (t_cs is not None and not t_cs.is_empty()) else None
+
+        parts, pal = cls._pack_parts([("Garden_Stake_Body", body, b_col), ("Garden_Stake_Text", t_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, pt, 0.0, stake_len * 0.45))
+        return parts, pal, {"stake_len": stake_len}
+
+    # 11. SNAP-ON CABLE ID TAG (3-10mm cable Ø)
+    @classmethod
+    def build_cable_tag(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#0284C7")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        cable_d = max(3.0, min(10.5, float(base.get("cable_d", 5.0))))
+        pw = max(28.0, min(62.0, float(base.get("w", 40.0))))
+        ph = max(12.0, min(22.0, float(base.get("h", 16.0))))
+        pt = max(2.2, min(4.0, float(base.get("t", 2.8))))
+
+        # Flag label + snap-on C-clip collar on left edge (-X)
+        flag = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, 4.0), 0.0, pt)
+        cx = -pw * 0.5 - cable_d * 0.45
+        clip_r_out = cable_d * 0.5 + 2.2
+        clip_o = cls._m_cyl(clip_r_out, clip_r_out, pt + 3.0, 32, cx, 0.0, 0.0)
+        clip_i = cls._m_cyl(cable_d * 0.5, cable_d * 0.5, pt + 4.0, 28, cx, 0.0, -0.5)
+        # Opening slit on -X side (78% of cable_d for positive snap retention)
+        slit = cls._m_box(clip_r_out + 2.0, cable_d * 0.78, pt + 4.0, cx - clip_r_out * 0.65, 0.0, -0.5)
+        body = flag + (clip_o - clip_i - slit)
+
+        t_cs = cls._build_text_cs(txt, target_w=pw * 0.80, target_h=ph * 0.58, scene=scene, font_cache=font_cache)
+        t_mf = m3d.Manifold.extrude(t_cs, 0.8).translate([0.0, 0.0, pt]) if (t_cs is not None and not t_cs.is_empty()) else None
+
+        parts, pal = cls._pack_parts([("Cable_Tag_Body", body, b_col), ("Cable_Tag_Label", t_mf, txt_col)])
+        return parts, pal, {"cable_d": cable_d}
+
+    # 12. MONOGRAM VALET / TRINKET DISH
+    @classmethod
+    def build_trinket_dish(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#F5F0EB")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        diam = max(75.0, min(145.0, float(base.get("w", 104.0))))
+        rim_h = max(10.0, min(22.0, float(base.get("box_depth", 15.0))))
+        dish_style = str(base.get("dish_style", "scalloped")).lower()
+        floor_t = 3.0
+        wall = 3.2
+
+        if dish_style == "hexagon":
+            p_out = SmoothVectorizer.hexagon_poly(diam, diam)
+            p_in = SmoothVectorizer.hexagon_poly(diam - 2.0 * wall, diam - 2.0 * wall)
+        elif dish_style == "circle":
+            p_out = SmoothVectorizer.circle_poly(0.0, 0.0, diam * 0.5, None, 64)
+            p_in = SmoothVectorizer.circle_poly(0.0, 0.0, diam * 0.5 - wall, None, 64)
+        else:
+            # Scalloped boutique trinket dish
+            p_out, p_in = [], []
+            for i in range(96):
+                a = 2.0 * math.pi * i / 96.0
+                r = diam * 0.47 + 3.2 * math.cos(12.0 * a)
+                p_out.append((r * math.cos(a), r * math.sin(a)))
+                ri = r - wall
+                p_in.append((ri * math.cos(a), ri * math.sin(a)))
+        dish = cls._m_extrude_poly(p_out, 0.0, rim_h) - cls._m_extrude_poly(p_in, floor_t, rim_h + 1.0)
+
+        t_cs = cls._build_text_cs(txt, target_w=diam * 0.56, target_h=diam * 0.34, scene=scene, font_cache=font_cache)
+        t_mf = m3d.Manifold.extrude(t_cs, 0.8).translate([0.0, 0.0, floor_t]) if (t_cs is not None and not t_cs.is_empty()) else None
+
+        parts, pal = cls._pack_parts([("Trinket_Dish_Body", dish, b_col), ("Trinket_Dish_Monogram", t_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, floor_t))
+        return parts, pal, {"dish_style": dish_style}
+
+    # 13. WINE GLASS CHARM & DRINK STIRRER (Party / Wedding Batch 60)
+    @classmethod
+    def build_drink_charm(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#D4AF37")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        mode = str(base.get("drink_mode", "glass_charm")).lower()  # glass_charm | rim_clip | stirrer
+        pt = max(2.0, min(3.6, float(base.get("t", 2.4))))
+
+        t_lyrs_dc = [l for l in (scene.get("layers", []) or []) if not l.get("hidden") and l.get("type") == "text" and str(l.get("text", "")).strip()]
+        t0_dc = t_lyrs_dc[0] if t_lyrs_dc else None
+
+        if mode == "stirrer":
+            # Center medallion at (0, 0) so text & artwork 3D gizmos align 1:1 on the round head!
+            head_d = max(26.0, min(44.0, float(base.get("w", 36.0))))
+            stick_len = max(110.0, min(175.0, float(base.get("stick_len", 145.0))))
+            head = cls._m_cyl(head_d * 0.5, head_d * 0.5, pt, 48, 0.0, 0.0, 0.0)
+            stick = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(4.6, stick_len, 2.0), 0.0, pt).translate([0.0, -stick_len * 0.5 - head_d * 0.35, 0.0])
+            body = head + stick
+            t_mf = None
+            if t0_dc is not None:
+                tw = max(8.0, min(head_d * 0.88, float(t0_dc.get("w", head_d * 0.72))))
+                th = max(4.0, min(head_d * 0.75, float(t0_dc.get("h", head_d * 0.36))))
+                tx = max(-head_d * 0.42, min(head_d * 0.42, float(t0_dc.get("x", 0.0))))
+                ty = max(-head_d * 0.42, min(head_d * 0.42, float(t0_dc.get("y", 0.0))))
+                trot = float(t0_dc.get("rot", 0.0))
+                tzh = max(0.4, min(2.4, float(t0_dc.get("z_h", 0.8))))
+                txt_col = str(t0_dc.get("color", txt_col)).upper()
+                t_cs = cls._build_text_cs(str(t0_dc.get("text", "")), target_w=tw, target_h=th, scene=scene, font_cache=font_cache)
+                if t_cs is not None and not t_cs.is_empty():
+                    if abs(trot) > 0.05:
+                        t_cs = t_cs.rotate(-trot)
+                    t_mf = m3d.Manifold.extrude(t_cs, tzh).translate([tx, ty, pt])
+        elif mode == "rim_clip":
+            # Universal Glass Rim / Foot Clip: 3.0mm slot with flared 5.0mm entry funnel — slides onto ANY glass rim with zero flex!
+            pw = max(28.0, min(52.0, float(base.get("w", 36.0))))
+            ph = max(24.0, min(42.0, float(base.get("h", 32.0))))
+            disc = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, min(pw, ph) * 0.46), 0.0, pt)
+            # Bottom slot for sliding onto glass rim (3.0mm inner slot + flared 5.4mm funnel mouth)
+            rim_slot = cls._m_box(3.0, ph * 0.42, pt + 2.0, 0.0, -ph * 0.34, -1.0)
+            funnel = cls._m_extrude_poly([(-3.0, -ph * 0.52), (3.0, -ph * 0.52), (1.5, -ph * 0.38), (-1.5, -ph * 0.38)], -1.0, pt + 1.0)
+            body = disc - rim_slot - funnel
+            t_mf = None
+            if t0_dc is not None:
+                tw = max(8.0, min(pw * 0.84, float(t0_dc.get("w", pw * 0.72))))
+                th = max(4.0, min(ph * 0.46, float(t0_dc.get("h", ph * 0.32))))
+                tx = max(-pw * 0.38, min(pw * 0.38, float(t0_dc.get("x", 0.0))))
+                ty = max(-ph * 0.10, min(ph * 0.35, float(t0_dc.get("y", ph * 0.16))))
+                trot = float(t0_dc.get("rot", 0.0))
+                tzh = max(0.4, min(2.4, float(t0_dc.get("z_h", 0.8))))
+                txt_col = str(t0_dc.get("color", txt_col)).upper()
+                t_cs = cls._build_text_cs(str(t0_dc.get("text", "")), target_w=tw, target_h=th, scene=scene, font_cache=font_cache)
+                if t_cs is not None and not t_cs.is_empty():
+                    if abs(trot) > 0.05:
+                        t_cs = t_cs.rotate(-trot)
+                    t_mf = m3d.Manifold.extrude(t_cs, tzh).translate([tx, ty, pt])
+        else:
+            # Wine Glass Stem C-Clip: slim 1.6mm flexible arms + wide 80% flared entry mouth -> glides gently onto 7-10mm glass stem!
+            pw = max(32.0, min(64.0, float(base.get("w", 46.0))))
+            ph = max(18.0, min(32.0, float(base.get("h", 24.0))))
+            stem_d = max(7.0, min(13.0, float(base.get("stem_d", 9.5))))
+            arm_w = 1.6
+            tag = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(pw, ph, ph * 0.42), 0.0, pt)
+            cx = -pw * 0.5 - stem_d * 0.5 - 1.2
+            # Smooth connecting neck between tag and flexible C-ring
+            neck = cls._m_box(4.0, 5.2, pt, -pw * 0.5 - 0.8, 0.0, 0.0)
+            c_out = cls._m_cyl(stem_d * 0.5 + arm_w, stem_d * 0.5 + arm_w, pt, 40, cx, 0.0, 0.0)
+            c_in = cls._m_cyl(stem_d * 0.5, stem_d * 0.5, pt + 2.0, 36, cx, 0.0, -1.0)
+            # Wide 80% entry mouth + flared lead-in funnel so PLA flexes <= 1.0mm per arm (zero breakage!)
+            slit = cls._m_box(stem_d + 6.0, stem_d * 0.80, pt + 2.0, cx - stem_d * 0.55, 0.0, -1.0)
+            # Flared lead-in tips on both arm ends
+            tip_y = stem_d * 0.40 + arm_w * 0.45
+            tip_x = cx - stem_d * 0.34
+            tip_top = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(3.0, arm_w, 0.7), 0.0, pt).rotate([0.0, 0.0, -35.0]).translate([tip_x - 1.2, tip_y + 0.9, 0.0])
+            tip_bot = cls._m_extrude_poly(SmoothVectorizer.rounded_rect_poly(3.0, arm_w, 0.7), 0.0, pt).rotate([0.0, 0.0, 35.0]).translate([tip_x - 1.2, -tip_y - 0.9, 0.0])
+            body = tag + neck + ((c_out - c_in - slit) + tip_top + tip_bot)
+            t_mf = None
+            if t0_dc is not None:
+                tw = max(10.0, min(pw * 0.86, float(t0_dc.get("w", pw * 0.78))))
+                th = max(4.5, min(ph * 0.75, float(t0_dc.get("h", ph * 0.52))))
+                tx = max(-pw * 0.38, min(pw * 0.38, float(t0_dc.get("x", 0.0))))
+                ty = max(-ph * 0.35, min(ph * 0.35, float(t0_dc.get("y", 0.0))))
+                trot = float(t0_dc.get("rot", 0.0))
+                tzh = max(0.4, min(2.4, float(t0_dc.get("z_h", 0.8))))
+                txt_col = str(t0_dc.get("color", txt_col)).upper()
+                t_cs = cls._build_text_cs(str(t0_dc.get("text", "")), target_w=tw, target_h=th, scene=scene, font_cache=font_cache)
+                if t_cs is not None and not t_cs.is_empty():
+                    if abs(trot) > 0.05:
+                        t_cs = t_cs.rotate(-trot)
+                    t_mf = m3d.Manifold.extrude(t_cs, tzh).translate([tx, ty, pt])
+
+        parts, pal = cls._pack_parts([("Drink_Charm_Body", body, b_col), ("Drink_Charm_Name", t_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, pt))
+        return parts, pal, {"drink_mode": mode}
+
+    # 14. AIRTAG / SMARTTAG KEYCHAIN CASE (Verified Apple AirTag Ø31.9 x 8.0mm -> Ø32.3 x 8.2mm pocket)
+    @classmethod
+    def build_tracker_case(cls, scene: Dict[str, Any], image_cache: Dict[str, Any], font_cache: Optional[Dict[str, bytes]] = None) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+        base = scene.get("base", {}) or {}
+        b_col = str(base.get("color", "#0F172A")).upper()
+        txt, _, _, txt_col, _, _ = cls._primary_text_and_icon(scene)
+        inner_d = max(28.0, min(42.0, float(base.get("tracker_d", 32.3))))
+        inner_h = max(6.5, min(12.0, float(base.get("tracker_h", 8.2))))
+        wall = max(2.2, min(4.0, float(base.get("wall", 2.8))))
+        outer_r = inner_d * 0.5 + wall
+        total_h = inner_h + 2.2
+
+        # Outer shell + snap retaining lip + acoustic/push-out back hole + keychain loop
+        shell = cls._m_cyl(outer_r, outer_r, total_h, 56, 0.0, 0.0, 0.0)
+        pocket = cls._m_cyl(inner_d * 0.5, inner_d * 0.5, inner_h + 1.0, 52, 0.0, 0.0, 2.0)
+        # Small retaining rim ring at top (0.7mm overhang)
+        ret_lip = cls._m_cyl(inner_d * 0.5 + 0.4, inner_d * 0.5 + 0.4, 1.2, 48, 0.0, 0.0, total_h - 1.2) - cls._m_cyl(inner_d * 0.5 - 0.8, inner_d * 0.5 - 0.8, 1.6, 48, 0.0, 0.0, total_h - 1.4)
+        # Bottom acoustic sound vent ring (keeps AirTag 2 85dB speaker loud)
+        vent = cls._m_cyl(inner_d * 0.24, inner_d * 0.24, 4.0, 32, 0.0, 0.0, -1.0)
+        case_mf = (shell - pocket - vent) + ret_lip
+        case_mf = cls._add_top_loop(case_mf, outer_r - 1.0, 0.0, total_h * 0.55, od=11.0, id_mm=5.2)
+
+        # Separate snap-fit front lid/cap placed beside case (+X) with custom name/icon!
+        lx = outer_r * 2.0 + 10.0
+        # Clean snap-fit cap: inner friction ring at z=0..1.4 (inset), decorative cap face at z=1.4..3.2, raised text visibly on top at z=3.2..4.0!
+        cap_plug = cls._m_cyl(inner_d * 0.5 - 0.22, inner_d * 0.5 - 0.22, 1.6, 48, lx, 0.0, 0.0)
+        cap_face = cls._m_cyl(outer_r - 0.2, outer_r - 0.2, 2.0, 52, lx, 0.0, 1.4)
+        cap = cap_plug + cap_face
+        t_cs = cls._build_text_cs(txt, target_w=inner_d * 0.72, target_h=inner_d * 0.34, scene=scene, font_cache=font_cache)
+        t_mf = m3d.Manifold.extrude(t_cs, 0.9).translate([lx, 0.0, 3.4]) if (t_cs is not None and not t_cs.is_empty()) else None
+
+        parts, pal = cls._pack_parts([("Tracker_Case_&_Cap", case_mf + cap, b_col), ("Tracker_Cap_Name", t_mf, txt_col)] + cls._extra_artwork_parts_flat(scene, image_cache, 3.4, lx, 0.0))
+        return parts, pal, {"inner_d": inner_d, "inner_h": inner_h}
+
+    # TRANSVERSAL UPGRADE: Dual-Sided Rear Text / Phone / QR (flush at z=0, mirrored for PEI!)
+    @classmethod
+    def apply_dual_sided_back(
+        cls,
+        parts: List[Dict[str, Any]],
+        palette: List[str],
+        scene: Dict[str, Any],
+        font_cache: Optional[Dict[str, bytes]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        base = scene.get("base", {}) or {}
+        if not bool(base.get("dual_sided", False)) or m3d is None or not parts:
+            return parts, palette
+        back_txt = str(base.get("back_text", "")).strip()
+        back_col = str(base.get("back_color", "#FFFFFF")).upper()
+        if not back_txt:
+            return parts, palette
+        lo, hi = parts[0]["mesh"].bounds()
+        bw = max(20.0, float(hi[0] - lo[0]))
+        bh = max(12.0, float(hi[1] - lo[1]))
+        cx = 0.5 * (float(lo[0]) + float(hi[0]))
+        cy = 0.5 * (float(lo[1]) + float(hi[1]))
+        cs = cls._build_text_cs(back_txt, target_w=bw * 0.62, target_h=min(12.0, bh * 0.36), scene=scene, font_cache=font_cache)
+        if cs is None or cs.is_empty():
+            return parts, palette
+        # Mirror along X so it reads cleanly when flipped over from PEI bed (z=0..0.6mm)
+        mpolys = SmoothVectorizer.mirror_x_polys(cs.to_polygons())
+        mcs = m3d.CrossSection(mpolys)
+        if mcs.is_empty():
+            return parts, palette
+        back_mf = m3d.Manifold.extrude(mcs, 0.6).translate([cx, cy, 0.0])
+        md = MeshData.from_manifold(back_mf)
+        if len(md.tris) > 0:
+            parts.append({"name": "Dual_Sided_Back_Text", "mesh": md, "hex": back_col})
+            if back_col not in palette:
+                palette.append(back_col)
+        return parts, palette
+
+
+
+import urllib.request
+import urllib.parse
+import urllib.error
+import pathlib
+
+try:
+    from PIL import Image as _PILImage  # type: ignore
+except ImportError:
+    _PILImage = None  # type: ignore
+
+AI_NETWORK_URLS = [
+    "https://api.cloudflare.com",
+    "https://gen.pollinations.ai",
+    "https://generativelanguage.googleapis.com",
+    "https://api.openai.com",
+    "https://router.huggingface.co",
+    "http://localhost",
+    "http://127.0.0.1",
+]
+
+_CUSTOMIZER_LIB_DIR = pathlib.Path(os.path.expanduser("~")) / ".orca_customizer_studio_lib"
+
+_AI_STYLE_PROMPTS = {
+    "mascot": "flat vector 2D cute mascot illustration, bold clean black outlines, 3 solid flat colors on pure white background, zero gradients, zero shadows, centered emblem ideal for 3D printing AMS keychain",
+    "logo": "minimalist geometric brand logo emblem, bold clean solid vector shapes, 2-3 flat colors on pure white background, zero gradients, crisp edges for 3D printed corporate sign",
+    "pet": "adorable simplified pet portrait emblem silhouette, bold clean vector shapes, 3 flat colors on pure white background, no photorealistic shading, ready for 3D printed pet tag",
+    "crest": "modern clean heraldic crest and badge icon, bold thick vector lines, 2-3 flat solid colors on pure white background, no thin filigree, 3D printable emblem",
+    "botanical": "clean bold botanical herb and flower silhouette illustration, thick connected stems, 2 flat solid colors on pure white background, ideal for 3D printed garden stake",
+    "chibi": "kawaii chibi sticker art character, thick bold outlines, 3-4 flat vibrant colors on pure white background, zero gradients, perfect for 3D printed charm or fidget",
+}
+
+
+def _declare_plugin_permissions() -> None:
+    """Declare upfront permissions inside register_capabilities() using OrcaSlicer 2.5+ API."""
+    if not orca or not hasattr(orca, "request_permissions"):
+        return
+    fs_rw: List[str] = [
+        str(_CFG_FILE_PATH),
+        str(_CUSTOMIZER_LIB_DIR),
+        os.path.join(str(_CUSTOMIZER_LIB_DIR), "*"),
+    ]
+    net_urls: List[str] = list(AI_NETWORK_URLS)
+    try:
+        cfg = _load_v3_cfg()
+        exp_dir = str(cfg.get("custom_export_dir") or "").strip()
+        if exp_dir:
+            fs_rw.append(exp_dir)
+            fs_rw.append(os.path.join(exp_dir, "*"))
+        ol = str(cfg.get("ollama_url") or "").strip()
+        if ol.startswith(("http://", "https://")):
+            ps = urllib.parse.urlsplit(ol)
+            if ps.scheme and ps.hostname:
+                orig = f"{ps.scheme}://{ps.hostname}"
+                if orig not in net_urls:
+                    net_urls.append(orig)
+    except Exception:
+        pass
+
+    def _clean(lst: List[str]) -> List[str]:
+        seen = set()
+        out = []
+        for s in lst:
+            sv = str(s or "").strip()
+            if sv and sv not in seen:
+                seen.add(sv)
+                out.append(sv)
+        return out
+
+    try:
+        orca.request_permissions(fs_readwrite=_clean(fs_rw), network_http=_clean(net_urls), threading=True)
+    except TypeError:
+        try:
+            orca.request_permissions(network_http=_clean(net_urls), threading=True)
+        except Exception:
+            try:
+                orca.request_permissions(network_http=_clean(net_urls))
+            except Exception:
+                pass
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int = 95) -> Tuple[bytes, str]:
+    body = json.dumps(payload).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", "User-Agent": "OrcaCustomizerStudio/5.0.0"}
+    hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), str(resp.headers.get("Content-Type", ""))
+
+
+def _http_post_multipart(
+    url: str,
+    fields: Dict[str, str],
+    files: Sequence[Tuple[str, str, str, bytes]],
+    headers: Dict[str, str],
+    timeout: int = 110,
+) -> Tuple[bytes, str]:
+    bnd = "----OrcaCustomizerBoundary7L3D"
+    parts: List[bytes] = []
+    for k, v in fields.items():
+        parts.append(f"--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+    for fname, fn, ctype, fbytes in files:
+        parts.append(
+            f"--{bnd}\r\nContent-Disposition: form-data; name=\"{fname}\"; filename=\"{fn}\"\r\nContent-Type: {ctype}\r\n\r\n".encode("utf-8")
+            + fbytes + b"\r\n"
+        )
+    parts.append(f"--{bnd}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+    hdrs = {"Content-Type": f"multipart/form-data; boundary={bnd}", "User-Agent": "OrcaCustomizerStudio/5.0.0"}
+    hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), str(resp.headers.get("Content-Type", ""))
+
+
+def _extract_image_bytes(data: bytes, ctype: str) -> bytes:
+    ct = (ctype or "").lower()
+    if ct.startswith("image/") or data[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF"):
+        return data
+    j = json.loads(data.decode("utf-8", errors="replace"))
+    if isinstance(j, dict):
+        res = j.get("result")
+        if isinstance(res, dict) and res.get("image"):
+            return base64.b64decode(res["image"])
+        if isinstance(j.get("data"), list) and j["data"]:
+            d0 = j["data"][0]
+            if isinstance(d0, dict):
+                if d0.get("b64_json"):
+                    return base64.b64decode(d0["b64_json"])
+                if d0.get("url"):
+                    with urllib.request.urlopen(d0["url"], timeout=60) as r2:
+                        return r2.read()
+        if isinstance(j.get("candidates"), list):
+            for c in j["candidates"]:
+                for p in ((c.get("content") or {}).get("parts") or []):
+                    ind = p.get("inlineData") or p.get("inline_data")
+                    if isinstance(ind, dict) and ind.get("data"):
+                        return base64.b64decode(ind["data"])
+        if isinstance(j.get("images"), list) and j["images"]:
+            return base64.b64decode(j["images"][0])
+        if j.get("image"):
+            return base64.b64decode(j["image"])
+    raise RuntimeError("AI provider returned no image payload.")
+
+
+def _generate_ai_customizer_art(prompt: str, ai_style: str = "mascot", source_png_b64: str = "") -> Tuple[bytes, str]:
+    cfg = _load_v3_cfg()
+    provider = str(cfg.get("ai_provider") or "cloudflare").lower().strip()
+    is_i2i = bool(source_png_b64 and source_png_b64.strip())
+    style_desc = _AI_STYLE_PROMPTS.get(ai_style, _AI_STYLE_PROMPTS["mascot"])
+    up = (prompt or "cute smiling cat emblem").strip()
+    full_prompt = (
+        f"Transform this photo into a {style_desc}. Keep the main subject clearly recognizable: {up}"
+        if is_i2i else f"{up}, {style_desc}"
+    )
+
+    src_bytes = b""
+    if is_i2i and _PILImage is not None:
+        s_clean = source_png_b64.split(",", 1)[1] if "," in source_png_b64 else source_png_b64
+        im_in = _PILImage.open(io.BytesIO(base64.b64decode(s_clean))).convert("RGB")
+        im_in.thumbnail((480, 480), _PILImage.Resampling.LANCZOS)
+        ibuf = io.BytesIO()
+        im_in.save(ibuf, format="PNG", optimize=True)
+        src_bytes = ibuf.getvalue()
+
+    if provider == "cloudflare":
+        acc = str(cfg.get("cf_account_id") or "").strip()
+        tok = str(cfg.get("cf_api_token") or "").strip()
+        if not acc or not tok:
+            raise RuntimeError("Configure Cloudflare Account ID & API Token in Plugins -> Configuration.")
+        if is_i2i and src_bytes:
+            model = str(cfg.get("cf_img2img_model") or "@cf/black-forest-labs/flux-2-klein-4b").strip()
+            url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}"
+            data, ctype = _http_post_multipart(
+                url,
+                fields={"prompt": full_prompt},
+                files=[("input_image_0", "source.png", "image/png", src_bytes)],
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+        else:
+            model = str(cfg.get("cf_model") or "@cf/black-forest-labs/flux-1-schnell").strip()
+            url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}"
+            data, ctype = _http_post_json(url, {"prompt": full_prompt}, {"Authorization": f"Bearer {tok}"})
+        return _extract_image_bytes(data, ctype), f"Cloudflare Workers AI ({model.split('/')[-1]})"
+
+    if provider == "pollinations":
+        key = str(cfg.get("pollinations_key") or "").strip()
+        model = str(cfg.get("pollinations_model") or "flux").strip()
+        q = urllib.parse.quote(full_prompt)
+        url = f"https://gen.pollinations.ai/image/{q}?model={urllib.parse.quote(model)}&width=768&height=768&nologo=true"
+        hdrs = {"User-Agent": "OrcaCustomizerStudio/5.0.0"}
+        if key:
+            hdrs["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=95) as resp:
+            return resp.read(), f"Pollinations ({model})"
+
+    if provider == "gemini":
+        key = str(cfg.get("gemini_key") or "").strip()
+        if not key:
+            raise RuntimeError("Configure Google Gemini API Key in Plugins -> Configuration.")
+        model = str(cfg.get("gemini_model") or "gemini-2.5-flash-image").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}"
+        parts_req: List[Dict[str, Any]] = [{"text": full_prompt}]
+        if is_i2i and src_bytes:
+            parts_req.append({"inlineData": {"mimeType": "image/png", "data": base64.b64encode(src_bytes).decode("ascii")}})
+        payload = {"contents": [{"parts": parts_req}], "generationConfig": {"responseModalities": ["IMAGE"]}}
+        data, ctype = _http_post_json(url, payload, {})
+        return _extract_image_bytes(data, ctype), f"Google Gemini ({model})"
+
+    if provider == "openai":
+        key = str(cfg.get("openai_key") or "").strip()
+        if not key:
+            raise RuntimeError("Configure OpenAI API Key in Plugins -> Configuration.")
+        model = str(cfg.get("openai_model") or "gpt-image-1").strip()
+        url = "https://api.openai.com/v1/images/generations"
+        payload = {"model": model, "prompt": full_prompt, "size": "1024x1024", "response_format": "b64_json"}
+        data, ctype = _http_post_json(url, payload, {"Authorization": f"Bearer {key}"})
+        return _extract_image_bytes(data, ctype), f"OpenAI ({model})"
+
+    if provider == "huggingface":
+        tok = str(cfg.get("hf_token") or "").strip()
+        if not tok:
+            raise RuntimeError("Configure Hugging Face Token in Plugins -> Configuration.")
+        model = str(cfg.get("hf_model") or "black-forest-labs/FLUX.1-schnell").strip()
+        url = f"https://router.huggingface.co/hf-inference/models/{model}"
+        data, ctype = _http_post_json(url, {"inputs": full_prompt}, {"Authorization": f"Bearer {tok}"})
+        return _extract_image_bytes(data, ctype), f"Hugging Face ({model.split('/')[-1]})"
+
+    if provider == "ollama":
+        base_u = str(cfg.get("ollama_url") or "http://localhost:11434").rstrip("/")
+        model = str(cfg.get("ollama_model") or "x/flux2-klein:4b").strip()
+        payload: Dict[str, Any] = {"model": model, "prompt": full_prompt, "stream": False}
+        if is_i2i and src_bytes:
+            payload["images"] = [base64.b64encode(src_bytes).decode("ascii")]
+        data, ctype = _http_post_json(f"{base_u}/api/generate", payload, {}, timeout=160)
+        return _extract_image_bytes(data, ctype), f"Local Ollama ({model})"
+
+    raise RuntimeError(f"Unsupported AI provider: {provider}")
+
+
+class CustomizerArtLibrary:
+    """Persists saved AI emblems & icons in ~/.orca_customizer_studio_lib with 96x96 PNG thumbnails."""
+
+    @classmethod
+    def _ensure(cls) -> None:
+        _CUSTOMIZER_LIB_DIR.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def save_item(cls, png_bytes: bytes, label: str = "AI Art") -> Dict[str, Any]:
+        cls._ensure()
+        item_id = f"art_{int(time.time()*1000)}"
+        fpath = _CUSTOMIZER_LIB_DIR / f"{item_id}.png"
+        fpath.write_bytes(png_bytes)
+        meta_p = _CUSTOMIZER_LIB_DIR / f"{item_id}.json"
+        meta = {"id": item_id, "label": (label or "AI Art")[:42], "ts": int(time.time())}
+        meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return {"id": item_id, "label": meta["label"], "thumb_b64": cls._make_thumb_b64(png_bytes)}
+
+    @classmethod
+    def _make_thumb_b64(cls, png_bytes: bytes) -> str:
+        if _PILImage is None:
+            return base64.b64encode(png_bytes).decode("ascii")
+        im = _PILImage.open(io.BytesIO(png_bytes)).convert("RGBA")
+        im.thumbnail((96, 96), _PILImage.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    @classmethod
+    def list_items(cls) -> List[Dict[str, Any]]:
+        if not _CUSTOMIZER_LIB_DIR.is_dir():
+            return []
+        out: List[Dict[str, Any]] = []
+        for p in sorted(_CUSTOMIZER_LIB_DIR.glob("art_*.png"), reverse=True)[:24]:
+            iid = p.stem
+            lbl = iid
+            mp = _CUSTOMIZER_LIB_DIR / f"{iid}.json"
+            if mp.is_file():
+                try:
+                    lbl = str(json.loads(mp.read_text(encoding="utf-8")).get("label") or iid)
+                except Exception:
+                    pass
+            try:
+                out.append({"id": iid, "label": lbl, "thumb_b64": cls._make_thumb_b64(p.read_bytes())})
+            except Exception:
+                pass
+        return out
+
+    @classmethod
+    def load_bytes(cls, item_id: str) -> Optional[bytes]:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item_id or ""))
+        p = _CUSTOMIZER_LIB_DIR / f"{safe_id}.png"
+        return p.read_bytes() if p.is_file() else None
+
+    @classmethod
+    def delete_item(cls, item_id: str) -> bool:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item_id or ""))
+        ok = False
+        for ext in (".png", ".json"):
+            p = _CUSTOMIZER_LIB_DIR / f"{safe_id}{ext}"
+            if p.is_file():
+                p.unlink()
+                ok = True
+        return ok
+
+
 class CustomizerV3Engine:
     NFC_PRESETS: Dict[str, Dict[str, Any]] = {
         "nfc_25_recess": {"diam": 25.6, "depth": 0.8, "embedded": False, "cap": True},
@@ -2882,6 +4454,25 @@ class CustomizerV3Engine:
         if builder == "music_plaque":
             pts, pal, _ = V4ParametricProductBuilders.build_music_plaque(scene, font_cache=font_cache)
             return V4ParametricProductBuilders.apply_extra_layers(pts, pal, scene, image_cache, font_cache, z_top=float(base.get("t", 3.2)), base_t=float(base.get("t", 3.2)), skip_types=("text", "qr", "loop"))
+        _v5_map = {
+            "concentric_fidget": V5CommercialProductBuilders.build_concentric_fidget,
+            "pen_holder": V5CommercialProductBuilders.build_pen_holder,
+            "sliding_puzzle": V5CommercialProductBuilders.build_sliding_puzzle,
+            "tumbler_tag": V5CommercialProductBuilders.build_tumbler_tag,
+            "clog_charm": V5CommercialProductBuilders.build_clog_charm,
+            "pet_collar_slide": V5CommercialProductBuilders.build_pet_collar_slide,
+            "carabiner_keychain": V5CommercialProductBuilders.build_carabiner_keychain,
+            "phone_stand": V5CommercialProductBuilders.build_phone_stand,
+            "lip_balm_holder": V5CommercialProductBuilders.build_lip_balm_holder,
+            "garden_stake": V5CommercialProductBuilders.build_garden_stake,
+            "cable_tag": V5CommercialProductBuilders.build_cable_tag,
+            "trinket_dish": V5CommercialProductBuilders.build_trinket_dish,
+            "drink_charm": V5CommercialProductBuilders.build_drink_charm,
+            "tracker_case": V5CommercialProductBuilders.build_tracker_case,
+        }
+        if builder in _v5_map:
+            pts, pal, _ = _v5_map[builder](scene, image_cache, font_cache=font_cache)
+            return V5CommercialProductBuilders.apply_dual_sided_back(pts, pal, scene, font_cache=font_cache)
         b_shape = str(base.get("shape", "rounded_rect")).lower()
         bw = max(20.0, min(250.0, float(base.get("w", 80.0))))
         bh = max(20.0, min(250.0, float(base.get("h", 40.0))))
@@ -3663,6 +5254,7 @@ class CustomizerV3Engine:
                 mf_col = cls._union_mf(mlist)
                 cidx = pal.index(hx_u) if hx_u in pal else (pal.append(hx_u) or len(pal) - 1)
                 parts.append({"name": f"Layer_{hx_u.lstrip('#')}", "mesh": MeshData.from_manifold(mf_col), "hex": hx_u, "color_idx": cidx})
+            parts, pal = V5CommercialProductBuilders.apply_dual_sided_back(parts, pal, scene, font_cache=font_cache)
             return parts, pal
 
         # Pure-NumPy Watertight Fallback (used ONLY in VM CLI self-tests when manifold3d is absent)
@@ -3717,6 +5309,7 @@ class CustomizerV3Engine:
                     cidx = pal.index(hxu) if hxu in pal else (pal.append(hxu) or len(pal) - 1)
                     md = MeshData.extrude_mask(cm, eff_bt, eff_bt + zh, px, ox=lx - mw * px * 0.5, oy=ly - mh * px * 0.5)
                     parts.append({"name": f"Img_{ci}", "mesh": md, "hex": hxu, "color_idx": cidx})
+        parts, pal = V5CommercialProductBuilders.apply_dual_sided_back(parts, pal, scene, font_cache=font_cache)
         return parts, pal
 
     @classmethod
@@ -3735,18 +5328,32 @@ class CustomizerV3Engine:
         for r in (rows or []):
             if isinstance(r, dict):
                 nm = str(r.get("name", "")).strip()
+                sub = str(r.get("subtitle", "")).strip()
                 qr = str(r.get("qr", "")).strip()
-                if nm or qr:
-                    clean_rows.append({"name": nm, "qr": qr, "mask_b64": r.get("mask_b64"), "mask_w": r.get("mask_w"), "mask_h": r.get("mask_h"), "char_masks": r.get("char_masks")})
+                if nm or sub or qr:
+                    clean_rows.append({"name": nm, "subtitle": sub, "qr": qr, "mask_b64": r.get("mask_b64"), "mask_w": r.get("mask_w"), "mask_h": r.get("mask_h"), "char_masks": r.get("char_masks")})
+            elif isinstance(r, (list, tuple)) and len(r) >= 3:
+                nm, sub, qr = str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip()
+                if nm or sub or qr:
+                    clean_rows.append({"name": nm, "subtitle": sub, "qr": qr})
             elif isinstance(r, (list, tuple)) and len(r) >= 2:
                 nm, qr = str(r[0]).strip(), str(r[1]).strip()
                 if nm or qr:
-                    clean_rows.append({"name": nm, "qr": qr})
+                    clean_rows.append({"name": nm, "subtitle": "", "qr": qr})
             else:
                 s = str(r).strip()
                 if s:
-                    a, b = (s.split("|", 1) if "|" in s else (s, ""))
-                    clean_rows.append({"name": a.strip(), "qr": b.strip()})
+                    cols = [c.strip() for c in s.split("|")]
+                    if len(cols) >= 3:
+                        clean_rows.append({"name": cols[0], "subtitle": cols[1], "qr": cols[2]})
+                    elif len(cols) == 2:
+                        # Auto-detect URL/WiFi as QR vs plain text as Subtitle
+                        if cols[1].lower().startswith(("http://", "https://", "wifi:", "mailto:", "tel:")):
+                            clean_rows.append({"name": cols[0], "subtitle": "", "qr": cols[1]})
+                        else:
+                            clean_rows.append({"name": cols[0], "subtitle": cols[1], "qr": ""})
+                    else:
+                        clean_rows.append({"name": cols[0], "subtitle": "", "qr": ""})
             if len(clean_rows) >= 60:
                 break
         if not clean_rows:
@@ -3754,7 +5361,7 @@ class CustomizerV3Engine:
 
         built_items: List[Tuple[str, List[Dict[str, Any]], Tuple[float, float, float, float]]] = []
         for idx, row_d in enumerate(clean_rows):
-            nm, qrt = row_d["name"], row_d["qr"]
+            nm, subt, qrt = row_d["name"], row_d.get("subtitle", ""), row_d["qr"]
             sc_i = json.loads(json.dumps(scene))
             sc_i["_batch_autosnug"] = True
             if force_raised:
@@ -3765,27 +5372,33 @@ class CustomizerV3Engine:
                     for lyr in sc_i.get("layers", []):
                         if str(lyr.get("mode", "")) == "flush":
                             lyr["mode"] = "raise"
-            replaced_txt = False
+            txt_idx = 0
             replaced_qr = False
             for lyr in sc_i.get("layers", []):
                 if lyr.get("hidden"):
                     continue
-                if lyr.get("type") == "text" and not replaced_txt and nm:
-                    lyr["text"] = nm
-                    if row_d.get("mask_b64") and row_d.get("mask_w") and row_d.get("mask_h") and not lyr.get("font_id"):
-                        lyr["mask_b64"] = row_d["mask_b64"]
-                        lyr["mask_w"] = int(row_d["mask_w"])
-                        lyr["mask_h"] = int(row_d["mask_h"])
-                    else:
+                if lyr.get("type") == "text":
+                    if txt_idx == 0 and nm:
+                        lyr["text"] = nm
+                        if row_d.get("mask_b64") and row_d.get("mask_w") and row_d.get("mask_h") and not lyr.get("font_id"):
+                            lyr["mask_b64"] = row_d["mask_b64"]
+                            lyr["mask_w"] = int(row_d["mask_w"])
+                            lyr["mask_h"] = int(row_d["mask_h"])
+                        else:
+                            lyr.pop("mask_b64", None)
+                            lyr.pop("mask_w", None)
+                            lyr.pop("mask_h", None)
+                        if row_d.get("char_masks"):
+                            lyr["char_masks"] = row_d["char_masks"]
+                    elif txt_idx == 1 and subt:
+                        lyr["text"] = subt
                         lyr.pop("mask_b64", None)
-                        lyr.pop("mask_w", None)
-                        lyr.pop("mask_h", None)
-                    if row_d.get("char_masks"):
-                        lyr["char_masks"] = row_d["char_masks"]
-                    replaced_txt = True
+                    txt_idx += 1
                 elif lyr.get("type") == "qr" and not replaced_qr and qrt:
                     lyr["qr_text"] = qrt
                     replaced_qr = True
+            if subt and bool((sc_i.get("base") or {}).get("dual_sided", False)):
+                sc_i["base"]["back_text"] = subt
             iparts, _ = cls.build_scene(sc_i, image_cache, font_cache=font_cache)
             xs_all, ys_all = [], []
             for p in iparts:
@@ -4412,6 +6025,88 @@ class CustomizerV3Controller:
     def handle_message(cls, data: Dict[str, Any], post_fn: Any) -> Dict[str, Any]:
         act = str(data.get("action", "")).strip()
         try:
+            if act == "ai_generate":
+                prompt = str(data.get("prompt", "")).strip()
+                ai_style = str(data.get("ai_style", "mascot")).strip()
+                src_b64 = str(data.get("source_png_b64", "") or "")
+                img_bytes, prov_label = _generate_ai_customizer_art(prompt, ai_style=ai_style, source_png_b64=src_b64)
+                if _PILImage is None:
+                    raise RuntimeError("Pillow is required to decode AI images.")
+                im = _PILImage.open(io.BytesIO(img_bytes)).convert("RGBA")
+                im.thumbnail((320, 320), _PILImage.Resampling.LANCZOS)
+                arr = np.asarray(im, dtype=np.uint8).copy()
+                img_id = f"ai_{int(time.time()*1000)}"
+                cls._image_cache[img_id] = arr
+                h, w = arr.shape[:2]
+                lmap, pal = quantize_rgba_smooth(arr, n_colors=int(data.get("img_colors", 4)), remove_bg=True, bg_tol=18.0)
+                prev = np.zeros((h, w, 4), dtype=np.uint8)
+                for ci, hx in enumerate(pal):
+                    s_h = hx.lstrip("#")
+                    rgb = (int(s_h[0:2], 16), int(s_h[2:4], 16), int(s_h[4:6], 16))
+                    prev[lmap == ci] = [rgb[0], rgb[1], rgb[2], 255]
+                step = max(1, max(h, w) // 110)
+                ps = np.ascontiguousarray(prev[::step, ::step, :])
+                ph, pw = ps.shape[:2]
+                lib_item = CustomizerArtLibrary.save_item(img_bytes, label=prompt or ai_style)
+                resp = {
+                    "type": "ai_art_ready", "ok": True, "img_id": img_id,
+                    "provider": prov_label, "pw": pw, "ph": ph, "palette": pal,
+                    "prev_b64": base64.b64encode(ps.tobytes()).decode("ascii"),
+                    "png_b64": base64.b64encode(img_bytes).decode("ascii"),
+                    "library": CustomizerArtLibrary.list_items(),
+                    "saved_item": lib_item,
+                }
+                post_fn(resp)
+                return resp
+
+            if act == "ai_library_list":
+                cfg = _load_v3_cfg()
+                resp = {
+                    "type": "ai_library_ready", "ok": True,
+                    "provider": str(cfg.get("ai_provider") or "cloudflare"),
+                    "library": CustomizerArtLibrary.list_items(),
+                }
+                post_fn(resp)
+                return resp
+
+            if act == "ai_library_use":
+                item_id = str(data.get("item_id", "")).strip()
+                raw_b = CustomizerArtLibrary.load_bytes(item_id)
+                if not raw_b or _PILImage is None:
+                    err = {"type": "error", "ok": False, "message": "Library artwork not found."}
+                    post_fn(err)
+                    return err
+                im = _PILImage.open(io.BytesIO(raw_b)).convert("RGBA")
+                im.thumbnail((320, 320), _PILImage.Resampling.LANCZOS)
+                arr = np.asarray(im, dtype=np.uint8).copy()
+                img_id = f"lib_{item_id}"
+                cls._image_cache[img_id] = arr
+                h, w = arr.shape[:2]
+                lmap, pal = quantize_rgba_smooth(arr, n_colors=4, remove_bg=True, bg_tol=18.0)
+                prev = np.zeros((h, w, 4), dtype=np.uint8)
+                for ci, hx in enumerate(pal):
+                    s_h = hx.lstrip("#")
+                    rgb = (int(s_h[0:2], 16), int(s_h[2:4], 16), int(s_h[4:6], 16))
+                    prev[lmap == ci] = [rgb[0], rgb[1], rgb[2], 255]
+                step = max(1, max(h, w) // 110)
+                ps = np.ascontiguousarray(prev[::step, ::step, :])
+                ph, pw = ps.shape[:2]
+                resp = {
+                    "type": "ai_art_ready", "ok": True, "img_id": img_id,
+                    "provider": "My Art Library", "pw": pw, "ph": ph, "palette": pal,
+                    "prev_b64": base64.b64encode(ps.tobytes()).decode("ascii"),
+                    "png_b64": base64.b64encode(raw_b).decode("ascii"),
+                    "library": CustomizerArtLibrary.list_items(),
+                }
+                post_fn(resp)
+                return resp
+
+            if act == "ai_library_delete":
+                CustomizerArtLibrary.delete_item(str(data.get("item_id", "")))
+                resp = {"type": "ai_library_ready", "ok": True, "library": CustomizerArtLibrary.list_items()}
+                post_fn(resp)
+                return resp
+
             if act == "render_qr":
                 mat = QREncoder.encode(str(data.get("qr_text", "https://orcaslicer.com")))
                 h, w = mat.shape
@@ -4700,8 +6395,24 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">Customizer Studio <span class="badge">v4.3.0 · Pro Ecosystem</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
+    <div class="brand">Customizer Studio <span class="badge">v5.0.0 · 40 Templates + AI</span> <span class="wt-badge" id="wtBadge">WATERTIGHT · 0 open</span></div>
     <select id="tplSel" title="3D Product Templates" style="max-width:245px;">
+      <optgroup label="v5.0 Viral &amp; Commercial Builders (14 New)">
+        <option value="concentric_fidget">Concentric Passthrough Fidget Keychain (PIP)</option>
+        <option value="pen_holder">Custom Name Pen Holder / Desk Organizer</option>
+        <option value="sliding_puzzle">Sliding Tile Puzzle (3x3 / 3x4 / 4x4 PIP)</option>
+        <option value="tumbler_tag">Tumbler Nameplate (30/40oz) + Straw Topper</option>
+        <option value="clog_charm">Clog / Croc Charm (Parametric Pin)</option>
+        <option value="pet_collar_slide">Silent Slide-On Pet Collar Tag (10-25mm)</option>
+        <option value="carabiner_keychain">Carabiner Name Keychain (Print-in-Place)</option>
+        <option value="phone_stand">Corporate Desk Phone Stand / Dock</option>
+        <option value="lip_balm_holder">Lip Balm Holder Keychain (14-24mm)</option>
+        <option value="garden_stake">Garden &amp; Herb Plant Stake</option>
+        <option value="cable_tag">Snap-On Cable ID Tag (3-10mm)</option>
+        <option value="trinket_dish">Monogram Valet / Trinket Dish</option>
+        <option value="drink_charm">Wine Glass Charm &amp; Drink Stirrer</option>
+        <option value="tracker_case">AirTag / SmartTag Keychain Case</option>
+      </optgroup>
             <optgroup label="Viral Parametric 3D Products (v4.0)">
         <option value="spinning_gear">Spinning Gear Name Keychain (V-Groove PIP)</option>
         <option value="flexi_name">Flexi Articulated Name Keychain (PIP)</option>
@@ -4752,7 +6463,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
     <button type="button" class="tbtn active" id="btnSnap" title="Magnetic Center Snap" data-i18n="snap">Snap</button>
     <button type="button" class="tbtn" id="btnFlip" title="Flip Front / Back View" data-i18n="front">Front</button>
     <button type="button" class="tbtn" id="btnProjModal" title="Projects Gallery &amp; .JSON" data-i18n="projects">Projects</button>
-    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (27)" data-i18n="gallery">Gallery (27)</button>
+    <button type="button" class="tbtn" id="btnGalleryModal" title="Visual Template Gallery (40)" data-i18n="gallery">Gallery (40)</button>
     <button type="button" class="tbtn" id="btnBatchModal" title="Batch Generator up to 60 items (Auto-Nest)" data-i18n="batch">Batch (60)</button>
     <div style="flex:1;"></div>
     <select id="themeSel" title="Theme" style="width:74px;"><option value="auto" data-i18n="th_auto">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
@@ -4763,6 +6474,11 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
   </div>
   <div class="recipes">
     <span class="rec-lbl" data-i18n="recipes_lbl">1-Click Recipes:</span>
+    <button type="button" class="recbtn" data-recipe="concentric_fidget">Cat Fidget (PIP)</button>
+    <button type="button" class="recbtn" data-recipe="pen_holder">Name Pen Holder</button>
+    <button type="button" class="recbtn" data-recipe="sliding_puzzle">Sliding Puzzle</button>
+    <button type="button" class="recbtn" data-recipe="tumbler_tag">Tumbler + Straw</button>
+    <button type="button" class="recbtn" data-recipe="clog_charm">Clog Charm</button>
     <button type="button" class="recbtn" data-recipe="kc_font_contour" data-i18n="rec_font_kc">Font Contour Keychain</button>
     <button type="button" class="recbtn" data-recipe="spinning_gear" data-i18n="rec_gear">Spinning Gear Keychain</button>
     <button type="button" class="recbtn" data-recipe="flexi_name" data-i18n="rec_flexi">Flexi Name Keychain</button>
@@ -4776,6 +6492,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
   <div class="main">
     <div class="rail">
       <div class="rail-lbl" data-i18n="add_el">Add Element</div>
+      <button type="button" class="addbtn" id="btnOpenAIStudio" style="background:linear-gradient(135deg,#0284c7,#7c3aed);color:#fff;border-color:#38bdf8;font-weight:700;">✨ <span>AI Art</span></button>
       <button type="button" class="addbtn" data-add="text">🔤 <span data-i18n="el_text">Text</span></button>
       <button type="button" class="addbtn" data-add="image">🖼️ <span data-i18n="el_img">Image</span></button>
       <button type="button" class="addbtn" data-add="qr">📱 <span data-i18n="el_qr">QR Code</span></button>
@@ -4809,6 +6526,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
         <span style="font-size:10.5px;color:#94a3b8;margin-left:4px;" data-i18n="explode_z">Explode Z:</span>
         <input type="range" id="explodeZ" min="0" max="12" step="0.5" value="0" style="width:80px;">
         <button type="button" class="tbtn" id="btnRef3D" data-i18n="refresh_3d">Refresh 3D</button>
+        <button type="button" class="tbtn" id="btnProofModal" title="1-Click Client Proof Studio PNG" style="border-color:#38bdf8;color:#38bdf8;">📸 Proof PNG</button>
         <button type="button" class="tbtn" id="btnSpinGears" style="display:none;" data-i18n="spin_gears">Spin Gears</button>
         <button type="button" class="tbtn" id="btnFlip45" style="display:none;" data-i18n="flip_45">Flip +/-45°</button>
       </div>
@@ -4841,11 +6559,12 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <div class="modal-bg" id="galleryModal">
   <div class="modal" style="max-width:740px;">
     <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong style="font-size:13.5px;color:#38bdf8;"><span data-i18n="gal_title">Orca Customizer Studio v4.3 · Template Gallery (27)</span></strong>
+      <strong style="font-size:13.5px;color:#38bdf8;"><span data-i18n="gal_title">Orca Customizer Studio v5.0 · Template Gallery (40)</span></strong>
       <button type="button" class="tbtn" id="btnCloseGal">✕</button>
     </div>
     <div style="display:flex;gap:5px;flex-wrap:wrap;" id="galCatBar">
-      <button type="button" class="tbtn active" data-gcat="all" data-i18n="gcat_all">All (27)</button>
+      <button type="button" class="tbtn active" data-gcat="all" data-i18n="gcat_all">All (40)</button>
+      <button type="button" class="tbtn" data-gcat="v5">NEW v5.0 (14)</button>
       <button type="button" class="tbtn" data-gcat="viral" data-i18n="gcat_viral">Fidget &amp; Mechanical</button>
       <button type="button" class="tbtn" data-gcat="keychain" data-i18n="gcat_kc">Keychains &amp; Tags</button>
       <button type="button" class="tbtn" data-gcat="signs" data-i18n="gcat_signs">Signs &amp; QR</button>
@@ -4855,6 +6574,64 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
     <div class="gal-grid" id="galGrid"></div>
   </div>
 </div>
+
+<div class="modal-bg" id="aiStudioModal">
+  <div class="modal" style="max-width:620px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:13.5px;color:#38bdf8;">✨ Multi-AI Emblem, Logo &amp; Mascot Studio (6 Providers)</strong>
+      <button type="button" class="tbtn" id="btnCloseAI">✕</button>
+    </div>
+    <div style="font-size:11px;color:#94a3b8;">Generate clean 3D-printable emblems, pet mascots &amp; logos or restyle a client photo (Img2Img). Configure keys in <b>Plugins → Configuration</b>.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;" id="aiStyleBar">
+      <button type="button" class="tbtn active" data-aistyle="mascot">Mascot</button>
+      <button type="button" class="tbtn" data-aistyle="logo">Minimal Logo</button>
+      <button type="button" class="tbtn" data-aistyle="pet">Pet Portrait</button>
+      <button type="button" class="tbtn" data-aistyle="crest">Crest / Badge</button>
+      <button type="button" class="tbtn" data-aistyle="botanical">Botanical</button>
+      <button type="button" class="tbtn" data-aistyle="chibi">Cute Chibi</button>
+    </div>
+    <textarea id="aiPromptInp" rows="2" placeholder="e.g., Cute smiling corgi puppy emblem with sunglasses, bold clean outlines" style="width:100%;padding:7px 9px;border-radius:7px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);font-size:12px;"></textarea>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <button type="button" class="tbtn pri" id="btnRunAIGen">✨ Generate AI Art</button>
+      <button type="button" class="tbtn" id="btnAIImg2Img">📷 Photo → Vector (Img2Img)</button>
+      <input type="file" id="aiSrcUpload" accept="image/*" style="display:none;">
+      <span id="aiStatusTxt" style="font-size:11px;color:#94a3b8;flex:1;">Ready (Cloudflare Free default)</span>
+    </div>
+    <div id="aiPreviewRow" style="display:none;gap:10px;align-items:center;background:rgba(15,23,42,0.4);padding:8px;border-radius:8px;border:1px solid var(--bd);">
+      <img id="aiPrevImg" style="width:96px;height:96px;object-fit:contain;border-radius:6px;background:#fff;" alt="AI Preview">
+      <div style="flex:1;display:flex;flex-direction:column;gap:5px;">
+        <div id="aiProvBadge" style="font-size:11px;color:#38bdf8;font-weight:700;"></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="tbtn pri" id="btnInsertAILayer" style="flex:1;">➕ Insert (Multicolor)</button>
+          <button type="button" class="tbtn" id="btnInsertAIMono" style="flex:1;">⬛ Insert (Monocolor)</button>
+        </div>
+      </div>
+    </div>
+    <div style="font-size:11px;font-weight:700;color:#94a3b8;margin-top:2px;">My Art Library (Saved 96×96)</div>
+    <div id="aiLibGrid" style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;max-height:150px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="proofModal">
+  <div class="modal" style="max-width:600px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:13.5px;color:#38bdf8;">📸 1-Click Client Proof Studio PNG</strong>
+      <button type="button" class="tbtn" id="btnCloseProof">✕</button>
+    </div>
+    <div style="font-size:11px;color:#94a3b8;">Export a clean studio mockup for WhatsApp / Etsy / Instagram client approval before printing.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;" id="proofBgBar">
+      <button type="button" class="tbtn active" data-pbg="dark">Dark Studio</button>
+      <button type="button" class="tbtn" data-pbg="marble">White Marble</button>
+      <button type="button" class="tbtn" data-pbg="oak">Warm Oak Wood</button>
+      <button type="button" class="tbtn" data-pbg="pastel">Pastel Blush</button>
+    </div>
+    <canvas id="proofCanvas" width="960" height="600" style="width:100%;border-radius:8px;border:1px solid var(--bd);"></canvas>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" class="tbtn pri" id="btnDownloadProof">⬇️ Download Proof PNG</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toastBanner">
   <span style="font-size:18px;">✅</span>
   <div style="flex:1;line-height:1.35;" id="toastText">Exported!</div>
@@ -4864,7 +6641,7 @@ html[data-theme="light"] .swap-strip{background:#f8fafc;border-color:#cbd5e1;col
 <div class="modal-bg" id="batchModal">
   <div class="modal" style="max-width:680px;">
     <div class="sec-h"><span data-i18n="batch_title">Visual Batch Generator (Auto-Nest .3MF)</span><button type="button" class="tbtn" id="btnCloseBatch">✕</button></div>
-    <div style="font-size:11px;color:#94a3b8;">Paste 1–30 lines (<code>Name</code> or <code>Name | QR_URL</code>), adjust bed &amp; spacing, preview the layout below, then click <b>Generate Batch .3MF</b>.</div>
+    <div style="font-size:11px;color:#94a3b8;">Paste 1–60 lines (<code>Name</code>, <code>Name | Subtitle</code>, or <code>Name | Subtitle | QR_URL</code>), adjust bed &amp; spacing, preview below, then click <b>Generate Batch .3MF</b>.</div>
     <div class="g2" style="grid-template-columns:1fr 1.25fr;gap:10px;align-items:stretch;">
       <div style="display:flex;flex-direction:column;gap:6px;">
         <textarea id="batchRows" rows="7" placeholder="ALICE&#10;BRUNO | https://orcaslicer.com&#10;CARLA&#10;DIEGO">ALICE
@@ -4913,7 +6690,7 @@ const I18N = {
   en:{
     add_el:"Add Element",add_hw:"Hardware",el_text:"Text",el_img:"Image",el_qr:"QR Code",el_icon:"Icon",el_shape:"Shape/Hole",el_loop:"Loop",el_hole:"Hole",el_nfc:"NFC / Mag",
     lbl_layers:"Layers",btn_3mf:"↓ Export Multicolor .3MF",btn_stl:"↓ Export .STL",base_btn:"Base",
-    undo:"Undo",redo:"Redo",snap:"Snap",front:"Front",projects:"Projects",gallery:"Gallery (27)",batch:"Batch (60)",
+    undo:"Undo",redo:"Redo",snap:"Snap",front:"Front",projects:"Projects",gallery:"Gallery (40)",batch:"Batch (60)",
     th_auto:"Auto",th_light:"Light",th_dark:"Dark",
     recipes_lbl:"1-Click Recipes:",rec_gear:"Spinning Gear Keychain",rec_flexi:"Flexi Name Keychain",rec_dual:"Dual Name Illusion",rec_flower:"Flower Name Keychain",rec_music:"Music / Wi-Fi Plaque",rec_cafe:"Cafe QR Stand",rec_light:"LED Lightbox",
     move_3d:"Move 3D",orbit_only:"Orbit Only",cam_34:"3/4 View",cam_top:"Top",cam_front:"Front",cam_bottom:"Bottom PEI",explode_z:"Explode Z:",refresh_3d:"Refresh 3D",spin_gears:"Spin Gears",flip_45:"Flip +/-45°",
@@ -4927,7 +6704,7 @@ const I18N = {
     timeline_pos:"Timeline Position",center_btn:"Center Button",qr_pad_col:"QR Pad Color",player_acc:"Player Accent",
     swaps_lbl:"1-Nozzle Swaps (0.20mm):",base_shape:"Base Shape",sticker_out:"Sticker Outline",
     width:"Width",height:"Height",thick:"Thick",corner_r:"Corner R",bevel_mm:"Bevel (mm)",base_col:"Base Color",rim_h:"Rim H (mm)",border_rim:"Border Rim",drip_rim:"Drip Rim",
-    gal_title:"Orca Customizer Studio v4.3 · Template Gallery (27)",gcat_all:"All (27)",gcat_viral:"Fidget & Mechanical",gcat_kc:"Keychains & Tags",gcat_signs:"Signs & QR",gcat_boxes:"Lightboxes & Boxes",gcat_stamps:"Stamps & Cutters",
+    gal_title:"Orca Customizer Studio v5.0 · Template Gallery (40)",gcat_all:"All (40)",gcat_viral:"Fidget & Mechanical",gcat_kc:"Keychains & Tags",gcat_signs:"Signs & QR",gcat_boxes:"Lightboxes & Boxes",gcat_stamps:"Stamps & Cutters",
     batch_title:"Visual Batch Generator (Auto-Nest .3MF)",b_spacing:"Spacing (mm)",b_bedw:"Bed W (mm)",b_bedh:"Bed H (mm)",b_preview:"Live Bed Nest Preview",cancel:"Cancel",batch_go:"↓ Generate Batch .3MF",
     proj_title:"Portable Projects (.JSON & Gallery)",save_proj:"Save Project",exp_json:"↓ Export .JSON",imp_json:"↑ Import .JSON",
     wt_ok:"WATERTIGHT · 0 open",wt_err:"OPEN EDGES: ",prev_3d:"3D Preview",parts_w:"parts",open_w:"open edges",exp_done:"Export Complete!",ready_msg:"Ready · Drag any element freely on the canvas!"
@@ -4935,7 +6712,7 @@ const I18N = {
   pt:{
     add_el:"Adicionar",add_hw:"Encaixes",el_text:"Texto",el_img:"Imagem",el_qr:"QR Code",el_icon:"Ícone",el_shape:"Forma/Furo",el_loop:"Argola",el_hole:"Furo",el_nfc:"NFC / Ímã",
     lbl_layers:"Camadas",btn_3mf:"↓ Exportar .3MF Multicolor",btn_stl:"↓ Exportar .STL",base_btn:"Base",
-    undo:"Desfazer",redo:"Refazer",snap:"Alinhar",front:"Frente",projects:"Projetos",gallery:"Galeria (26)",batch:"Lote (60)",
+    undo:"Desfazer",redo:"Refazer",snap:"Alinhar",front:"Frente",projects:"Projetos",gallery:"Galeria (40)",batch:"Lote (60)",
     th_auto:"Auto",th_light:"Claro",th_dark:"Escuro",
     recipes_lbl:"Receitas 1-Clique:",rec_gear:"Chaveiro Engrenagem",rec_flexi:"Chaveiro Flexi Nome",rec_dual:"Ilusão Duplo Nome",rec_flower:"Chaveiro Flor Nome",rec_music:"Placa Música / Wi-Fi",rec_cafe:"Display QR Café",rec_light:"Luminária LED",
     move_3d:"Mover 3D",orbit_only:"Só Orbitar",cam_34:"Vista 3/4",cam_top:"Topo",cam_front:"Frente",cam_bottom:"Base PEI",explode_z:"Explodir Z:",refresh_3d:"Atualizar 3D",spin_gears:"Girar Engrenagens",flip_45:"Girar ±45°",
@@ -4957,7 +6734,7 @@ const I18N = {
   es:{
     add_el:"Añadir",add_hw:"Herrajes",el_text:"Texto",el_img:"Imagen",el_qr:"Código QR",el_icon:"Icono",el_shape:"Forma/Hueco",el_loop:"Anilla",el_hole:"Agujero",el_nfc:"NFC / Imán",
     lbl_layers:"Capas",btn_3mf:"↓ Exportar .3MF Multicolor",btn_stl:"↓ Exportar .STL",base_btn:"Base",
-    undo:"Deshacer",redo:"Rehacer",snap:"Ajustar",front:"Frente",projects:"Proyectos",gallery:"Galería (26)",batch:"Lote (60)",
+    undo:"Deshacer",redo:"Rehacer",snap:"Ajustar",front:"Frente",projects:"Proyectos",gallery:"Galería (40)",batch:"Lote (60)",
     th_auto:"Auto",th_light:"Claro",th_dark:"Oscuro",
     recipes_lbl:"Recetas 1-Clic:",rec_gear:"Llavero Engranajes",rec_flexi:"Llavero Flexi Nombre",rec_dual:"Ilusión Doble Nombre",rec_flower:"Llavero Flor Nombre",rec_music:"Placa Música / Wi-Fi",rec_cafe:"Soporte QR Café",rec_light:"Caja de Luz LED",
     move_3d:"Mover 3D",orbit_only:"Solo Orbitar",cam_34:"Vista 3/4",cam_top:"Arriba",cam_front:"Frente",cam_bottom:"Base PEI",explode_z:"Explotar Z:",refresh_3d:"Actualizar 3D",spin_gears:"Girar Engranajes",flip_45:"Girar ±45°",
@@ -4979,7 +6756,7 @@ const I18N = {
   de:{
     add_el:"Elemente",add_hw:"Zubehör",el_text:"Text",el_img:"Bild",el_qr:"QR-Code",el_icon:"Symbol",el_shape:"Form/Loch",el_loop:"Öse",el_hole:"Loch",el_nfc:"NFC / Mag",
     lbl_layers:"Ebenen",btn_3mf:"↓ Multicolor .3MF",btn_stl:"↓ .STL Export",base_btn:"Basis",
-    undo:"Zurück",redo:"Vor",snap:"Raster",front:"Vorne",projects:"Projekte",gallery:"Galerie (26)",batch:"Serie (60)",
+    undo:"Zurück",redo:"Vor",snap:"Raster",front:"Vorne",projects:"Projekte",gallery:"Galerie (40)",batch:"Serie (60)",
     th_auto:"Auto",th_light:"Hell",th_dark:"Dunkel",
     recipes_lbl:"1-Klick-Vorlagen:",rec_gear:"Zahnrad-Anhänger",rec_flexi:"Flexi-Namensanhänger",rec_dual:"Doppelnamen-Illusion",rec_flower:"Blumen-Anhänger",rec_music:"Musik- / WLAN-Platte",rec_cafe:"Café QR-Ständer",rec_light:"LED-Leuchtkasten",
     move_3d:"3D Bewegen",orbit_only:"Nur Drehen",cam_34:"3/4-Ansicht",cam_top:"Oben",cam_front:"Vorne",cam_bottom:"Unten PEI",explode_z:"Explodieren Z:",refresh_3d:"3D Aktualisieren",spin_gears:"Zahnräder drehen",flip_45:"±45° drehen",
@@ -5001,7 +6778,7 @@ const I18N = {
   fr:{
     add_el:"Ajouter",add_hw:"Fixations",el_text:"Texte",el_img:"Image",el_qr:"Code QR",el_icon:"Icône",el_shape:"Forme/Trou",el_loop:"Anneau",el_hole:"Trou",el_nfc:"NFC / Aimant",
     lbl_layers:"Calques",btn_3mf:"↓ Exporter .3MF",btn_stl:"↓ Exporter .STL",base_btn:"Base",
-    undo:"Annuler",redo:"Rétablir",snap:"Aimant",front:"Face",projects:"Projets",gallery:"Galerie (26)",batch:"Lot (60)",
+    undo:"Annuler",redo:"Rétablir",snap:"Aimant",front:"Face",projects:"Projets",gallery:"Galerie (40)",batch:"Lot (60)",
     th_auto:"Auto",th_light:"Clair",th_dark:"Sombre",
     recipes_lbl:"Modèles 1-Clic :",rec_gear:"Porte-clés Engrenage",rec_flexi:"Porte-clés Flexi",rec_dual:"Illusion Double Nom",rec_flower:"Porte-clés Fleur",rec_music:"Plaque Musique / Wi-Fi",rec_cafe:"Support QR Café",rec_light:"Boîte Lumineuse LED",
     move_3d:"Déplacer 3D",orbit_only:"Orbite Seule",cam_34:"Vue 3/4",cam_top:"Dessus",cam_front:"Face",cam_bottom:"Dessous PEI",explode_z:"Éclater Z :",refresh_3d:"Actualiser 3D",spin_gears:"Tourner Engrenages",flip_45:"Basculer ±45°",
@@ -5023,7 +6800,7 @@ const I18N = {
   zh:{
     add_el:"添加元素",add_hw:"结构件",el_text:"文字",el_img:"图片",el_qr:"二维码",el_icon:"图标",el_shape:"形状/孔",el_loop:"钥匙环",el_hole:"孔",el_nfc:"NFC/磁铁",
     lbl_layers:"图层",btn_3mf:"↓ 导出多色 .3MF",btn_stl:"↓ 导出 .STL",base_btn:"底座",
-    undo:"撤销",redo:"重做",snap:"吸附",front:"正面",projects:"项目",gallery:"模板库 (26)",batch:"批量 (60)",
+    undo:"撤销",redo:"重做",snap:"吸附",front:"正面",projects:"项目",gallery:"模板库 (40)",batch:"批量 (60)",
     th_auto:"自动",th_light:"浅色",th_dark:"深色",
     recipes_lbl:"一键模板：",rec_gear:"旋转齿轮钥匙扣",rec_flexi:"柔性名字钥匙扣",rec_dual:"双名视觉错觉",rec_flower:"花朵名字钥匙扣",rec_music:"音乐/Wi-Fi铭牌",rec_cafe:"咖啡二维码立牌",rec_light:"LED灯箱",
     move_3d:"3D移动",orbit_only:"仅旋转",cam_34:"3/4视角",cam_top:"顶视图",cam_front:"前视图",cam_bottom:"底面PEI",explode_z:"Z轴分解：",refresh_3d:"刷新3D",spin_gears:"旋转齿轮",flip_45:"翻转±45°",
@@ -5037,7 +6814,7 @@ const I18N = {
     timeline_pos:"进度条位置",center_btn:"中间按钮",qr_pad_col:"二维码底色",player_acc:"强调色",
     swaps_lbl:"单喷头换料 (0.20mm)：",base_shape:"底座形状",sticker_out:"贴纸轮廓",
     width:"宽度",height:"高度",thick:"厚度",corner_r:"圆角",bevel_mm:"倒角 (mm)",base_col:"底座颜色",rim_h:"边框高 (mm)",border_rim:"立体边框",drip_rim:"防滴边",
-    gal_title:"Orca Customizer Studio v4.1 · 模板库 (26)",gcat_all:"全部 (26)",gcat_viral:"解压与机械",gcat_kc:"钥匙扣与吊牌",gcat_signs:"铭牌与二维码",gcat_boxes:"灯箱与收纳盒",gcat_stamps:"印章与饼干模",
+    gal_title:"Orca Customizer Studio v4.1 · 模板库 (40)",gcat_all:"全部 (26)",gcat_viral:"解压与机械",gcat_kc:"钥匙扣与吊牌",gcat_signs:"铭牌与二维码",gcat_boxes:"灯箱与收纳盒",gcat_stamps:"印章与饼干模",
     batch_title:"可视化批量生成 (自动排版 .3MF)",b_spacing:"间距 (mm)",b_bedw:"热床宽 (mm)",b_bedh:"热床深 (mm)",b_preview:"热床排版预览",cancel:"取消",batch_go:"↓ 生成批量 .3MF",
     proj_title:"便携项目 (.JSON 与列表)",save_proj:"保存项目",exp_json:"↓ 导出 .JSON",imp_json:"↑ 导入 .JSON",
     wt_ok:"水密模型 · 0 破面",wt_err:"开放边：",prev_3d:"3D预览",parts_w:"部件",open_w:"开放边",exp_done:"导出完成！",ready_msg:"就绪 · 可自由拖动任意元素！"
@@ -5045,7 +6822,7 @@ const I18N = {
   ja:{
     add_el:"要素追加",add_hw:"パーツ",el_text:"テキスト",el_img:"画像",el_qr:"QRコード",el_icon:"アイコン",el_shape:"図形/穴",el_loop:"キー環",el_hole:"穴",el_nfc:"NFC/磁石",
     lbl_layers:"レイヤー",btn_3mf:"↓ マルチカラー .3MF",btn_stl:"↓ .STL出力",base_btn:"ベース",
-    undo:"元に戻す",redo:"やり直す",snap:"スナップ",front:"正面",projects:"プロジェクト",gallery:"ギャラリー (26)",batch:"一括 (60)",
+    undo:"元に戻す",redo:"やり直す",snap:"スナップ",front:"正面",projects:"プロジェクト",gallery:"ギャラリー (40)",batch:"一括 (60)",
     th_auto:"自動",th_light:"ライト",th_dark:"ダーク",
     recipes_lbl:"ワンクリック:",rec_gear:"回転ギアキーホルダー",rec_flexi:"フレキシ名前タグ",rec_dual:"デュアル名前イリュージョン",rec_flower:"フラワー名前タグ",rec_music:"音楽/Wi-Fiプレート",rec_cafe:"カフェQRスタンド",rec_light:"LEDライトボックス",
     move_3d:"3D移動",orbit_only:"回転のみ",cam_34:"3/4ビュー",cam_top:"上面",cam_front:"正面",cam_bottom:"底面PEI",explode_z:"Z分解:",refresh_3d:"3D更新",spin_gears:"ギア回転",flip_45:"±45°反転",
@@ -5065,7 +6842,7 @@ const I18N = {
     wt_ok:"水密OK · 0開放",wt_err:"開放エッジ: ",prev_3d:"3Dプレビュー",parts_w:"パーツ",open_w:"開放エッジ",exp_done:"出力完了！",ready_msg:"準備完了 · 要素を自由にドラッグできます"
   }
 };
-const _EXTRA_I18N = {"en": {"mode_lbl": "Mode", "mode_raise": "Raise", "mode_flush": "Flush AMS", "mode_cut": "Cut / Hole", "depth_h": "Depth/H", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "W (mm)", "h_mm": "H (mm)", "btn_dup": "Duplicate", "btn_del": "Delete", "base_back": "Base ↗", "txt_multi": "Text (multi-line supported)", "font_lbl": "Font", "bold_lbl": "Bold", "italic_lbl": "Italic", "up_font": "Upload .TTF / .OTF", "builtin_cust": "Built-in or Custom", "reset_lbl": "Reset", "outer_d": "Outer Ø (mm)", "hole_d": "Hole Ø (mm)", "auto_dock_lbl": "Auto-Dock to Edge", "through_hole": "Through-Hole", "depth_mm": "Depth (mm)", "rim_d": "Eyelet Rim Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Custom Ø (mm)", "sealed_cav": "Sealed Cavity (Pause-to-Insert)", "qr_label": "QR URL / Text / Wi-Fi", "wifi_fmt": "Insert Wi-Fi QR Format", "icon_lbl": "Icon", "up_custom_ic": "Upload Custom PNG/SVG", "up_img": "Upload / Replace Image", "cols_range": "Colors (2-20)", "bg_tol": "BG Tol", "auto_rembg": "Auto-remove Background", "relief_ext": "Relief Extraction", "print_mode": "Print Mode", "pm_raised": "Raised Relief (Classic Top)", "pm_facedown": "Face-Down AMS (Glass PEI Top)", "pm_recessed": "Recessed / Engraved", "pm_snap": "Snap-Fit Inlays (No AMS!)", "acc_lbl": "3D Accessory", "acc_none": "None", "acc_stand": "Angled Display Stand Foot", "acc_cradle": "Business Card Cradle", "acc_clip": "Bookmark Page Clip", "acc_coaster": "Coaster Holder", "contour_margin": "Contour Margin", "wall_mm": "Wall (mm)", "draw_free": "Draw Freeform Base", "thru_cut": "Through-Hole (when Cut)", "geom_lbl": "Geometry", "one_color": "1-Color", "gallery": "Gallery (27)", "gal_title": "Orca Customizer Studio v4.3 · Template Gallery (27)", "gcat_all": "All (27)"}, "pt": {"mode_lbl": "Modo", "mode_raise": "Relevo", "mode_flush": "Embutido AMS", "mode_cut": "Corte / Furo", "depth_h": "Alt./Prof.", "color_lbl": "Cor", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "A (mm)", "btn_dup": "Duplicar", "btn_del": "Excluir", "base_back": "Base ↗", "txt_multi": "Texto (suporta várias linhas)", "font_lbl": "Fonte", "bold_lbl": "Negrito", "italic_lbl": "Itálico", "up_font": "Enviar .TTF / .OTF", "builtin_cust": "Nativa ou do Sistema", "reset_lbl": "Resetar", "outer_d": "Ø Externo (mm)", "hole_d": "Ø Furo (mm)", "auto_dock_lbl": "Encaixar na Borda", "through_hole": "Furo Passante", "depth_mm": "Profundidade (mm)", "rim_d": "Ø Borda do Ilhós", "nfc_preset": "Preset NFC / Ímã", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidade Selada (Pausa)", "qr_label": "URL / Texto / Wi-Fi do QR", "wifi_fmt": "Inserir Formato Wi-Fi QR", "icon_lbl": "Ícone", "up_custom_ic": "Enviar PNG/SVG Próprio", "up_img": "Enviar / Trocar Imagem", "cols_range": "Cores (2-20)", "bg_tol": "Tol. Fundo", "auto_rembg": "Remover Fundo Auto", "relief_ext": "Extração de Relevo", "print_mode": "Modo de Impressão", "pm_raised": "Relevo Alto (Topo Clássico)", "pm_facedown": "Face p/ Baixo AMS (Mesa PEI)", "pm_recessed": "Baixo Relevo / Gravado", "pm_snap": "Encaixe Snap-Fit (Sem AMS!)", "acc_lbl": "Acessório 3D", "acc_none": "Nenhum", "acc_stand": "Base Inclinada de Mesa", "acc_cradle": "Porta-Cartão de Visita", "acc_clip": "Clipe Marca-Página", "acc_coaster": "Suporte Porta-Copos", "contour_margin": "Margem Contorno", "wall_mm": "Parede (mm)", "draw_free": "Desenhar Base Livre", "thru_cut": "Furo Passante (no Corte)", "geom_lbl": "Geometria", "one_color": "1 Cor", "gallery": "Galeria (27)", "gal_title": "Orca Customizer Studio v4.3 · Galeria de Modelos (27)", "gcat_all": "Todos (27)"}, "es": {"mode_lbl": "Modo", "mode_raise": "Relieve", "mode_flush": "Al Ras AMS", "mode_cut": "Corte / Agujero", "depth_h": "Prof./Alt.", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "An (mm)", "h_mm": "Al (mm)", "btn_dup": "Duplicar", "btn_del": "Eliminar", "base_back": "Base ↗", "txt_multi": "Texto (varias líneas)", "font_lbl": "Fuente", "bold_lbl": "Negrita", "italic_lbl": "Cursiva", "up_font": "Subir .TTF / .OTF", "builtin_cust": "Integrada o Propia", "reset_lbl": "Restablecer", "outer_d": "Ø Exterior (mm)", "hole_d": "Ø Agujero (mm)", "auto_dock_lbl": "Ajustar al Borde", "through_hole": "Agujero Pasante", "depth_mm": "Profundidad (mm)", "rim_d": "Ø Borde Ojal", "nfc_preset": "Preset NFC / Imán", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidad Sellada (Pausa)", "qr_label": "URL / Texto / Wi-Fi QR", "wifi_fmt": "Insertar Formato Wi-Fi QR", "icon_lbl": "Icono", "up_custom_ic": "Subir PNG/SVG Propio", "up_img": "Subir / Cambiar Imagen", "cols_range": "Colores (2-20)", "bg_tol": "Tol. Fondo", "auto_rembg": "Quitar Fondo Auto", "relief_ext": "Extracción de Relieve", "print_mode": "Modo de Impresión", "pm_raised": "Relieve Alto (Clásico)", "pm_facedown": "Boca Abajo AMS (PEI)", "pm_recessed": "Grabado / Hundido", "pm_snap": "Encaje Snap-Fit (Sin AMS)", "acc_lbl": "Accesorio 3D", "acc_none": "Ninguno", "acc_stand": "Soporte Inclinado", "acc_cradle": "Tarjetero", "acc_clip": "Clip Marcapáginas", "acc_coaster": "Soporte Posavasos", "contour_margin": "Margen Contorno", "wall_mm": "Pared (mm)", "draw_free": "Dibujar Base Libre", "thru_cut": "Pasante (al Cortar)", "geom_lbl": "Geometría", "one_color": "1 Color", "gallery": "Galería (27)", "gal_title": "Orca Customizer Studio v4.3 · Galería (27)", "gcat_all": "Todos (27)"}, "de": {"mode_lbl": "Modus", "mode_raise": "Erhaben", "mode_flush": "Bündig AMS", "mode_cut": "Schnitt / Loch", "depth_h": "Tiefe/H", "color_lbl": "Farbe", "rot_lbl": "Rot °", "w_mm": "B (mm)", "h_mm": "H (mm)", "btn_dup": "Duplizieren", "btn_del": "Löschen", "base_back": "Basis ↗", "txt_multi": "Text (mehrzeilig)", "font_lbl": "Schriftart", "bold_lbl": "Fett", "italic_lbl": "Kursiv", "up_font": ".TTF / .OTF laden", "builtin_cust": "Integriert / System", "reset_lbl": "Zurücksetzen", "outer_d": "Außen-Ø (mm)", "hole_d": "Loch-Ø (mm)", "auto_dock_lbl": "Am Rand andocken", "through_hole": "Durchgangsloch", "depth_mm": "Tiefe (mm)", "rim_d": "Ösenrand-Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Ø (mm)", "sealed_cav": "Geschlossener Hohlraum", "qr_label": "QR URL / Text / WLAN", "wifi_fmt": "WLAN-QR-Format einfügen", "icon_lbl": "Symbol", "up_custom_ic": "Eigenes PNG/SVG laden", "up_img": "Bild laden / ersetzen", "cols_range": "Farben (2-20)", "bg_tol": "BG-Tol.", "auto_rembg": "Hintergrund entfernen", "relief_ext": "Relief-Extraktion", "print_mode": "Druckmodus", "pm_raised": "Erhabenes Relief", "pm_facedown": "Face-Down AMS (PEI)", "pm_recessed": "Vertieft / Graviert", "pm_snap": "Snap-Fit Inlays (Ohne AMS)", "acc_lbl": "3D-Zubehör", "acc_none": "Keines", "acc_stand": "Aufsteller-Fuß", "acc_cradle": "Visitenkartenhalter", "acc_clip": "Lesezeichen-Clip", "acc_coaster": "Untersetzer-Halter", "contour_margin": "Konturrand", "wall_mm": "Wand (mm)", "draw_free": "Freiform zeichnen", "thru_cut": "Durchgangsloch (Schnitt)", "geom_lbl": "Geometrie", "one_color": "1-Farbig", "gallery": "Galerie (27)", "gal_title": "Orca Customizer Studio v4.3 · Vorlagen (27)", "gcat_all": "Alle (27)"}, "fr": {"mode_lbl": "Mode", "mode_raise": "Relief", "mode_flush": "Affleurant AMS", "mode_cut": "Coupe / Trou", "depth_h": "Prof./H", "color_lbl": "Couleur", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "H (mm)", "btn_dup": "Dupliquer", "btn_del": "Supprimer", "base_back": "Base ↗", "txt_multi": "Texte (multiligne)", "font_lbl": "Police", "bold_lbl": "Gras", "italic_lbl": "Italique", "up_font": "Importer .TTF / .OTF", "builtin_cust": "Intégrée ou Système", "reset_lbl": "Réinitialiser", "outer_d": "Ø Ext. (mm)", "hole_d": "Ø Trou (mm)", "auto_dock_lbl": "Ancrer au Bord", "through_hole": "Trou Traversant", "depth_mm": "Profondeur (mm)", "rim_d": "Ø Bord Œillet", "nfc_preset": "Preset NFC / Aimant", "custom_d": "Ø Perso (mm)", "sealed_cav": "Cavité Scellée (Pause)", "qr_label": "URL / Texte / Wi-Fi QR", "wifi_fmt": "Insérer Format Wi-Fi QR", "icon_lbl": "Icône", "up_custom_ic": "Importer PNG/SVG", "up_img": "Importer / Remplacer Image", "cols_range": "Couleurs (2-20)", "bg_tol": "Tol. Fond", "auto_rembg": "Suppr. Fond Auto", "relief_ext": "Extraction Relief", "print_mode": "Mode d'Impression", "pm_raised": "Relief Haut (Classique)", "pm_facedown": "Face Basse AMS (PEI)", "pm_recessed": "Gravé / Creusé", "pm_snap": "Incrustation Snap-Fit (Sans AMS)", "acc_lbl": "Accessoire 3D", "acc_none": "Aucun", "acc_stand": "Pied Présentoir", "acc_cradle": "Porte-Cartes", "acc_clip": "Clip Marque-Page", "acc_coaster": "Support Dessous de Verre", "contour_margin": "Marge Contour", "wall_mm": "Paroi (mm)", "draw_free": "Dessiner Base Libre", "thru_cut": "Traversant (Coupe)", "geom_lbl": "Géométrie", "one_color": "1 Couleur", "gallery": "Galerie (27)", "gal_title": "Orca Customizer Studio v4.3 · Galerie (27)", "gcat_all": "Tous (27)"}, "zh": {"mode_lbl": "模式", "mode_raise": "凸起", "mode_flush": "齐平 AMS", "mode_cut": "镂空/打孔", "depth_h": "深度/高", "color_lbl": "颜色", "rot_lbl": "旋转 °", "w_mm": "宽 (mm)", "h_mm": "高 (mm)", "btn_dup": "复制", "btn_del": "删除", "base_back": "底座 ↗", "txt_multi": "文本 (支持多行)", "font_lbl": "字体", "bold_lbl": "加粗", "italic_lbl": "斜体", "up_font": "上传 .TTF / .OTF", "builtin_cust": "内置或系统字体", "reset_lbl": "重置", "outer_d": "外径 Ø (mm)", "hole_d": "孔径 Ø (mm)", "auto_dock_lbl": "自动贴边", "through_hole": "通孔", "depth_mm": "深度 (mm)", "rim_d": "孔圈外径", "nfc_preset": "NFC / 磁铁预设", "custom_d": "自定义 Ø (mm)", "sealed_cav": "封闭内腔 (暂停放入)", "qr_label": "二维码 URL / 文本 / Wi-Fi", "wifi_fmt": "插入 Wi-Fi 二维码格式", "icon_lbl": "图标", "up_custom_ic": "上传自定义 PNG/SVG", "up_img": "上传 / 替换图片", "cols_range": "颜色数 (2-20)", "bg_tol": "背景容差", "auto_rembg": "自动去背景", "relief_ext": "浮雕提取", "print_mode": "打印模式", "pm_raised": "顶部凸起 (经典)", "pm_facedown": "朝下多色 AMS (PEI 光面)", "pm_recessed": "凹陷 / 雕刻", "pm_snap": "卡扣拼色 (无需 AMS)", "acc_lbl": "3D 配件", "acc_none": "无", "acc_stand": "桌面斜支架", "acc_cradle": "名片架", "acc_clip": "书签夹", "acc_coaster": "杯垫收纳座", "contour_margin": "轮廓边距", "wall_mm": "壁厚 (mm)", "draw_free": "手绘自由底座", "thru_cut": "切割时打通孔", "geom_lbl": "几何", "one_color": "单色", "gallery": "模板库 (27)", "gal_title": "Orca Customizer Studio v4.3 · 模板库 (27)", "gcat_all": "全部 (27)"}, "ja": {"mode_lbl": "モード", "mode_raise": "浮き出し", "mode_flush": "面一 AMS", "mode_cut": "カット/穴", "depth_h": "深さ/高", "color_lbl": "色", "rot_lbl": "回転 °", "w_mm": "幅 (mm)", "h_mm": "高 (mm)", "btn_dup": "複製", "btn_del": "削除", "base_back": "ベース ↗", "txt_multi": "テキスト (複数行可)", "font_lbl": "フォント", "bold_lbl": "太字", "italic_lbl": "斜体", "up_font": ".TTF / .OTF 読込", "builtin_cust": "内蔵・システム", "reset_lbl": "リセット", "outer_d": "外径 Ø (mm)", "hole_d": "穴径 Ø (mm)", "auto_dock_lbl": "端に自動吸着", "through_hole": "貫通穴", "depth_mm": "深さ (mm)", "rim_d": "ハトメ外径", "nfc_preset": "NFC / 磁石プリセット", "custom_d": "カスタム Ø (mm)", "sealed_cav": "密閉空洞 (一時停止挿入)", "qr_label": "QR URL / テキスト / Wi-Fi", "wifi_fmt": "Wi-Fi QR形式を挿入", "icon_lbl": "アイコン", "up_custom_ic": "PNG/SVG を読込", "up_img": "画像を読込 / 変更", "cols_range": "色数 (2-20)", "bg_tol": "背景許容", "auto_rembg": "背景を自動削除", "relief_ext": "レリーフ抽出", "print_mode": "造形モード", "pm_raised": "浮き出し (標準)", "pm_facedown": "フェイスダウン AMS (PEI)", "pm_recessed": "凹み / 彫刻", "pm_snap": "スナップインレイ (AMS不要)", "acc_lbl": "3Dアクセサリ", "acc_none": "なし", "acc_stand": "傾斜スタンド", "acc_cradle": "名刺スタンド", "acc_clip": "しおりクリップ", "acc_coaster": "コースター立て", "contour_margin": "輪郭余白", "wall_mm": "壁厚 (mm)", "draw_free": "自由形状を描く", "thru_cut": "カット時は貫通穴", "geom_lbl": "形状", "one_color": "単色", "gallery": "ギャラリー (27)", "gal_title": "Orca Customizer Studio v4.3 · テンプレート (27)", "gcat_all": "すべて (27)"}};
+const _EXTRA_I18N = {"en": {"mode_lbl": "Mode", "mode_raise": "Raise", "mode_flush": "Flush AMS", "mode_cut": "Cut / Hole", "depth_h": "Depth/H", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "W (mm)", "h_mm": "H (mm)", "btn_dup": "Duplicate", "btn_del": "Delete", "base_back": "Base ↗", "txt_multi": "Text (multi-line supported)", "font_lbl": "Font", "bold_lbl": "Bold", "italic_lbl": "Italic", "up_font": "Upload .TTF / .OTF", "builtin_cust": "Built-in or Custom", "reset_lbl": "Reset", "outer_d": "Outer Ø (mm)", "hole_d": "Hole Ø (mm)", "auto_dock_lbl": "Auto-Dock to Edge", "through_hole": "Through-Hole", "depth_mm": "Depth (mm)", "rim_d": "Eyelet Rim Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Custom Ø (mm)", "sealed_cav": "Sealed Cavity (Pause-to-Insert)", "qr_label": "QR URL / Text / Wi-Fi", "wifi_fmt": "Insert Wi-Fi QR Format", "icon_lbl": "Icon", "up_custom_ic": "Upload Custom PNG/SVG", "up_img": "Upload / Replace Image", "cols_range": "Colors (2-20)", "bg_tol": "BG Tol", "auto_rembg": "Auto-remove Background", "relief_ext": "Relief Extraction", "print_mode": "Print Mode", "pm_raised": "Raised Relief (Classic Top)", "pm_facedown": "Face-Down AMS (Glass PEI Top)", "pm_recessed": "Recessed / Engraved", "pm_snap": "Snap-Fit Inlays (No AMS!)", "acc_lbl": "3D Accessory", "acc_none": "None", "acc_stand": "Angled Display Stand Foot", "acc_cradle": "Business Card Cradle", "acc_clip": "Bookmark Page Clip", "acc_coaster": "Coaster Holder", "contour_margin": "Contour Margin", "wall_mm": "Wall (mm)", "draw_free": "Draw Freeform Base", "thru_cut": "Through-Hole (when Cut)", "geom_lbl": "Geometry", "one_color": "1-Color", "gallery": "Gallery (40)", "gal_title": "Orca Customizer Studio v5.0 · Template Gallery (40)", "gcat_all": "All (40)"}, "pt": {"mode_lbl": "Modo", "mode_raise": "Relevo", "mode_flush": "Embutido AMS", "mode_cut": "Corte / Furo", "depth_h": "Alt./Prof.", "color_lbl": "Cor", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "A (mm)", "btn_dup": "Duplicar", "btn_del": "Excluir", "base_back": "Base ↗", "txt_multi": "Texto (suporta várias linhas)", "font_lbl": "Fonte", "bold_lbl": "Negrito", "italic_lbl": "Itálico", "up_font": "Enviar .TTF / .OTF", "builtin_cust": "Nativa ou do Sistema", "reset_lbl": "Resetar", "outer_d": "Ø Externo (mm)", "hole_d": "Ø Furo (mm)", "auto_dock_lbl": "Encaixar na Borda", "through_hole": "Furo Passante", "depth_mm": "Profundidade (mm)", "rim_d": "Ø Borda do Ilhós", "nfc_preset": "Preset NFC / Ímã", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidade Selada (Pausa)", "qr_label": "URL / Texto / Wi-Fi do QR", "wifi_fmt": "Inserir Formato Wi-Fi QR", "icon_lbl": "Ícone", "up_custom_ic": "Enviar PNG/SVG Próprio", "up_img": "Enviar / Trocar Imagem", "cols_range": "Cores (2-20)", "bg_tol": "Tol. Fundo", "auto_rembg": "Remover Fundo Auto", "relief_ext": "Extração de Relevo", "print_mode": "Modo de Impressão", "pm_raised": "Relevo Alto (Topo Clássico)", "pm_facedown": "Face p/ Baixo AMS (Mesa PEI)", "pm_recessed": "Baixo Relevo / Gravado", "pm_snap": "Encaixe Snap-Fit (Sem AMS!)", "acc_lbl": "Acessório 3D", "acc_none": "Nenhum", "acc_stand": "Base Inclinada de Mesa", "acc_cradle": "Porta-Cartão de Visita", "acc_clip": "Clipe Marca-Página", "acc_coaster": "Suporte Porta-Copos", "contour_margin": "Margem Contorno", "wall_mm": "Parede (mm)", "draw_free": "Desenhar Base Livre", "thru_cut": "Furo Passante (no Corte)", "geom_lbl": "Geometria", "one_color": "1 Cor", "gallery": "Galeria (40)", "gal_title": "Orca Customizer Studio v5.0 · Galeria de Modelos (40)", "gcat_all": "Todos (40)"}, "es": {"mode_lbl": "Modo", "mode_raise": "Relieve", "mode_flush": "Al Ras AMS", "mode_cut": "Corte / Agujero", "depth_h": "Prof./Alt.", "color_lbl": "Color", "rot_lbl": "Rot °", "w_mm": "An (mm)", "h_mm": "Al (mm)", "btn_dup": "Duplicar", "btn_del": "Eliminar", "base_back": "Base ↗", "txt_multi": "Texto (varias líneas)", "font_lbl": "Fuente", "bold_lbl": "Negrita", "italic_lbl": "Cursiva", "up_font": "Subir .TTF / .OTF", "builtin_cust": "Integrada o Propia", "reset_lbl": "Restablecer", "outer_d": "Ø Exterior (mm)", "hole_d": "Ø Agujero (mm)", "auto_dock_lbl": "Ajustar al Borde", "through_hole": "Agujero Pasante", "depth_mm": "Profundidad (mm)", "rim_d": "Ø Borde Ojal", "nfc_preset": "Preset NFC / Imán", "custom_d": "Ø Custom (mm)", "sealed_cav": "Cavidad Sellada (Pausa)", "qr_label": "URL / Texto / Wi-Fi QR", "wifi_fmt": "Insertar Formato Wi-Fi QR", "icon_lbl": "Icono", "up_custom_ic": "Subir PNG/SVG Propio", "up_img": "Subir / Cambiar Imagen", "cols_range": "Colores (2-20)", "bg_tol": "Tol. Fondo", "auto_rembg": "Quitar Fondo Auto", "relief_ext": "Extracción de Relieve", "print_mode": "Modo de Impresión", "pm_raised": "Relieve Alto (Clásico)", "pm_facedown": "Boca Abajo AMS (PEI)", "pm_recessed": "Grabado / Hundido", "pm_snap": "Encaje Snap-Fit (Sin AMS)", "acc_lbl": "Accesorio 3D", "acc_none": "Ninguno", "acc_stand": "Soporte Inclinado", "acc_cradle": "Tarjetero", "acc_clip": "Clip Marcapáginas", "acc_coaster": "Soporte Posavasos", "contour_margin": "Margen Contorno", "wall_mm": "Pared (mm)", "draw_free": "Dibujar Base Libre", "thru_cut": "Pasante (al Cortar)", "geom_lbl": "Geometría", "one_color": "1 Color", "gallery": "Galería (40)", "gal_title": "Orca Customizer Studio v5.0 · Galería (40)", "gcat_all": "Todos (40)"}, "de": {"mode_lbl": "Modus", "mode_raise": "Erhaben", "mode_flush": "Bündig AMS", "mode_cut": "Schnitt / Loch", "depth_h": "Tiefe/H", "color_lbl": "Farbe", "rot_lbl": "Rot °", "w_mm": "B (mm)", "h_mm": "H (mm)", "btn_dup": "Duplizieren", "btn_del": "Löschen", "base_back": "Basis ↗", "txt_multi": "Text (mehrzeilig)", "font_lbl": "Schriftart", "bold_lbl": "Fett", "italic_lbl": "Kursiv", "up_font": ".TTF / .OTF laden", "builtin_cust": "Integriert / System", "reset_lbl": "Zurücksetzen", "outer_d": "Außen-Ø (mm)", "hole_d": "Loch-Ø (mm)", "auto_dock_lbl": "Am Rand andocken", "through_hole": "Durchgangsloch", "depth_mm": "Tiefe (mm)", "rim_d": "Ösenrand-Ø", "nfc_preset": "NFC / Magnet Preset", "custom_d": "Ø (mm)", "sealed_cav": "Geschlossener Hohlraum", "qr_label": "QR URL / Text / WLAN", "wifi_fmt": "WLAN-QR-Format einfügen", "icon_lbl": "Symbol", "up_custom_ic": "Eigenes PNG/SVG laden", "up_img": "Bild laden / ersetzen", "cols_range": "Farben (2-20)", "bg_tol": "BG-Tol.", "auto_rembg": "Hintergrund entfernen", "relief_ext": "Relief-Extraktion", "print_mode": "Druckmodus", "pm_raised": "Erhabenes Relief", "pm_facedown": "Face-Down AMS (PEI)", "pm_recessed": "Vertieft / Graviert", "pm_snap": "Snap-Fit Inlays (Ohne AMS)", "acc_lbl": "3D-Zubehör", "acc_none": "Keines", "acc_stand": "Aufsteller-Fuß", "acc_cradle": "Visitenkartenhalter", "acc_clip": "Lesezeichen-Clip", "acc_coaster": "Untersetzer-Halter", "contour_margin": "Konturrand", "wall_mm": "Wand (mm)", "draw_free": "Freiform zeichnen", "thru_cut": "Durchgangsloch (Schnitt)", "geom_lbl": "Geometrie", "one_color": "1-Farbig", "gallery": "Galerie (40)", "gal_title": "Orca Customizer Studio v5.0 · Vorlagen (40)", "gcat_all": "Alle (40)"}, "fr": {"mode_lbl": "Mode", "mode_raise": "Relief", "mode_flush": "Affleurant AMS", "mode_cut": "Coupe / Trou", "depth_h": "Prof./H", "color_lbl": "Couleur", "rot_lbl": "Rot °", "w_mm": "L (mm)", "h_mm": "H (mm)", "btn_dup": "Dupliquer", "btn_del": "Supprimer", "base_back": "Base ↗", "txt_multi": "Texte (multiligne)", "font_lbl": "Police", "bold_lbl": "Gras", "italic_lbl": "Italique", "up_font": "Importer .TTF / .OTF", "builtin_cust": "Intégrée ou Système", "reset_lbl": "Réinitialiser", "outer_d": "Ø Ext. (mm)", "hole_d": "Ø Trou (mm)", "auto_dock_lbl": "Ancrer au Bord", "through_hole": "Trou Traversant", "depth_mm": "Profondeur (mm)", "rim_d": "Ø Bord Œillet", "nfc_preset": "Preset NFC / Aimant", "custom_d": "Ø Perso (mm)", "sealed_cav": "Cavité Scellée (Pause)", "qr_label": "URL / Texte / Wi-Fi QR", "wifi_fmt": "Insérer Format Wi-Fi QR", "icon_lbl": "Icône", "up_custom_ic": "Importer PNG/SVG", "up_img": "Importer / Remplacer Image", "cols_range": "Couleurs (2-20)", "bg_tol": "Tol. Fond", "auto_rembg": "Suppr. Fond Auto", "relief_ext": "Extraction Relief", "print_mode": "Mode d'Impression", "pm_raised": "Relief Haut (Classique)", "pm_facedown": "Face Basse AMS (PEI)", "pm_recessed": "Gravé / Creusé", "pm_snap": "Incrustation Snap-Fit (Sans AMS)", "acc_lbl": "Accessoire 3D", "acc_none": "Aucun", "acc_stand": "Pied Présentoir", "acc_cradle": "Porte-Cartes", "acc_clip": "Clip Marque-Page", "acc_coaster": "Support Dessous de Verre", "contour_margin": "Marge Contour", "wall_mm": "Paroi (mm)", "draw_free": "Dessiner Base Libre", "thru_cut": "Traversant (Coupe)", "geom_lbl": "Géométrie", "one_color": "1 Couleur", "gallery": "Galerie (40)", "gal_title": "Orca Customizer Studio v5.0 · Galerie (40)", "gcat_all": "Tous (40)"}, "zh": {"mode_lbl": "模式", "mode_raise": "凸起", "mode_flush": "齐平 AMS", "mode_cut": "镂空/打孔", "depth_h": "深度/高", "color_lbl": "颜色", "rot_lbl": "旋转 °", "w_mm": "宽 (mm)", "h_mm": "高 (mm)", "btn_dup": "复制", "btn_del": "删除", "base_back": "底座 ↗", "txt_multi": "文本 (支持多行)", "font_lbl": "字体", "bold_lbl": "加粗", "italic_lbl": "斜体", "up_font": "上传 .TTF / .OTF", "builtin_cust": "内置或系统字体", "reset_lbl": "重置", "outer_d": "外径 Ø (mm)", "hole_d": "孔径 Ø (mm)", "auto_dock_lbl": "自动贴边", "through_hole": "通孔", "depth_mm": "深度 (mm)", "rim_d": "孔圈外径", "nfc_preset": "NFC / 磁铁预设", "custom_d": "自定义 Ø (mm)", "sealed_cav": "封闭内腔 (暂停放入)", "qr_label": "二维码 URL / 文本 / Wi-Fi", "wifi_fmt": "插入 Wi-Fi 二维码格式", "icon_lbl": "图标", "up_custom_ic": "上传自定义 PNG/SVG", "up_img": "上传 / 替换图片", "cols_range": "颜色数 (2-20)", "bg_tol": "背景容差", "auto_rembg": "自动去背景", "relief_ext": "浮雕提取", "print_mode": "打印模式", "pm_raised": "顶部凸起 (经典)", "pm_facedown": "朝下多色 AMS (PEI 光面)", "pm_recessed": "凹陷 / 雕刻", "pm_snap": "卡扣拼色 (无需 AMS)", "acc_lbl": "3D 配件", "acc_none": "无", "acc_stand": "桌面斜支架", "acc_cradle": "名片架", "acc_clip": "书签夹", "acc_coaster": "杯垫收纳座", "contour_margin": "轮廓边距", "wall_mm": "壁厚 (mm)", "draw_free": "手绘自由底座", "thru_cut": "切割时打通孔", "geom_lbl": "几何", "one_color": "单色", "gallery": "模板库 (40)", "gal_title": "Orca Customizer Studio v5.0 · 模板库 (40)", "gcat_all": "全部 (40)"}, "ja": {"mode_lbl": "モード", "mode_raise": "浮き出し", "mode_flush": "面一 AMS", "mode_cut": "カット/穴", "depth_h": "深さ/高", "color_lbl": "色", "rot_lbl": "回転 °", "w_mm": "幅 (mm)", "h_mm": "高 (mm)", "btn_dup": "複製", "btn_del": "削除", "base_back": "ベース ↗", "txt_multi": "テキスト (複数行可)", "font_lbl": "フォント", "bold_lbl": "太字", "italic_lbl": "斜体", "up_font": ".TTF / .OTF 読込", "builtin_cust": "内蔵・システム", "reset_lbl": "リセット", "outer_d": "外径 Ø (mm)", "hole_d": "穴径 Ø (mm)", "auto_dock_lbl": "端に自動吸着", "through_hole": "貫通穴", "depth_mm": "深さ (mm)", "rim_d": "ハトメ外径", "nfc_preset": "NFC / 磁石プリセット", "custom_d": "カスタム Ø (mm)", "sealed_cav": "密閉空洞 (一時停止挿入)", "qr_label": "QR URL / テキスト / Wi-Fi", "wifi_fmt": "Wi-Fi QR形式を挿入", "icon_lbl": "アイコン", "up_custom_ic": "PNG/SVG を読込", "up_img": "画像を読込 / 変更", "cols_range": "色数 (2-20)", "bg_tol": "背景許容", "auto_rembg": "背景を自動削除", "relief_ext": "レリーフ抽出", "print_mode": "造形モード", "pm_raised": "浮き出し (標準)", "pm_facedown": "フェイスダウン AMS (PEI)", "pm_recessed": "凹み / 彫刻", "pm_snap": "スナップインレイ (AMS不要)", "acc_lbl": "3Dアクセサリ", "acc_none": "なし", "acc_stand": "傾斜スタンド", "acc_cradle": "名刺スタンド", "acc_clip": "しおりクリップ", "acc_coaster": "コースター立て", "contour_margin": "輪郭余白", "wall_mm": "壁厚 (mm)", "draw_free": "自由形状を描く", "thru_cut": "カット時は貫通穴", "geom_lbl": "形状", "one_color": "単色", "gallery": "ギャラリー (40)", "gal_title": "Orca Customizer Studio v5.0 · テンプレート (40)", "gcat_all": "すべて (40)"}};
 Object.keys(_EXTRA_I18N).forEach(k => { if (I18N[k]) Object.assign(I18N[k], _EXTRA_I18N[k]); });
 let _curLang = "en";
 function tr(k){ const d = I18N[_curLang] || I18N.en; return d[k] !== undefined ? d[k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
@@ -5113,6 +6890,82 @@ let pendingFontTargetId = null;
 
 function makeTemplate(key){
   const t = {
+    concentric_fidget: {
+      title:"concentric_fidget_keychain",
+      base:{builder:"concentric_fidget",shape:"circle",w:56,h:56,t:10.0,fidget_rings:6,fidget_shape:"cat",clearance:0.44,multicolor_rings:false,color:"#F97316",accent_color:"#FDE047",print_mode:"raised",accessory:"none"},
+      layers:[]
+    },
+    pen_holder: {
+      title:"custom_name_pen_holder",
+      base:{builder:"pen_holder",shape:"rounded_rect",w:148,h:54,t:3.0,box_depth:72,slots:3,wall:2.8,color:"#F472B6",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:110,h:34,rot:0,z_h:2.8,color:"#FFFFFF",mode:"raise",text:"AMELIA",font:"impact",bold:true,italic:false}]
+    },
+    sliding_puzzle: {
+      title:"sliding_tile_puzzle",
+      base:{builder:"sliding_puzzle",shape:"rounded_rect",w:76,h:104,t:6.4,puzzle_cols:3,puzzle_rows:4,tile_sz:21,clearance:0.38,color:"#FACC15",accent_color:"#F8FAFC",print_mode:"raised",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:45,w:52,h:8,rot:0,z_h:0.8,color:"#0F172A",mode:"raise",text:"PUZZLE",font:"sans",bold:true,italic:false},
+        {id:mkId(),type:"icon",x:0,y:-4,w:42,h:42,rot:0,z_h:0.6,color:"#0F172A",mode:"raise",icon:"star"}
+      ]
+    },
+    tumbler_tag: {
+      title:"tumbler_nameplate_straw_topper",
+      base:{builder:"tumbler_tag",shape:"pill",w:82,h:35,t:2.4,tumbler_size:"40oz",straw_d:10.6,color:"#EC4899",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:-6,w:58,h:13,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"SOPHIA",font:"script",bold:true,italic:false}]
+    },
+    clog_charm: {
+      title:"clog_croc_charm",
+      base:{builder:"clog_charm",shape:"circle",w:28,h:28,t:2.6,stem_d:5.8,stem_h:3.5,btn_d:12.0,color:"#0EA5E9",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:20,h:10,rot:0,z_h:0.9,color:"#FFFFFF",mode:"raise",text:"COOL",font:"sans",bold:true,italic:false}]
+    },
+    pet_collar_slide: {
+      title:"silent_pet_collar_tag",
+      base:{builder:"pet_collar_slide",shape:"rounded_rect",w:54,h:25,t:3.0,collar_w:20.0,strap_t:3.6,color:"#0F172A",print_mode:"raised",accessory:"none"},
+      layers:[
+        {id:mkId(),type:"text",x:0,y:4,w:38,h:10,rot:0,z_h:0.9,color:"#38BDF8",mode:"raise",text:"THOR",font:"sans",bold:true,italic:false},
+        {id:mkId(),type:"text",x:0,y:-6,w:38,h:6,rot:0,z_h:0.9,color:"#F59E0B",mode:"raise",text:"555-0199",font:"sans",bold:true,italic:false}
+      ]
+    },
+    carabiner_keychain: {
+      title:"carabiner_name_keychain",
+      base:{builder:"carabiner_keychain",shape:"pill",w:78,h:40,t:5.6,color:"#10B981",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:-12,w:46,h:10,rot:0,z_h:1.0,color:"#0F172A",mode:"raise",text:"EXPLORE",font:"sans",bold:true,italic:false}]
+    },
+    phone_stand: {
+      title:"corporate_desk_phone_stand",
+      base:{builder:"phone_stand",shape:"rounded_rect",w:76,h:86,t:4.4,box_depth:104,color:"#1E293B",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:10,w:56,h:14,rot:0,z_h:1.4,color:"#38BDF8",mode:"raise",text:"SEVENLABS",font:"sans",bold:true,italic:false}]
+    },
+    lip_balm_holder: {
+      title:"lip_balm_holder_keychain",
+      base:{builder:"lip_balm_holder",shape:"circle",w:22,h:22,t:2.4,tube_d:16.2,wall:2.4,box_depth:52,color:"#EC4899",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:34,h:10,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"GLOSS",font:"sans",bold:true,italic:false}]
+    },
+    garden_stake: {
+      title:"garden_herb_plant_stake",
+      base:{builder:"garden_stake",shape:"rounded_rect",w:72,h:30,t:2.8,stake_len:88,color:"#16A34A",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:30,w:58,h:14,rot:0,z_h:1.0,color:"#FFFFFF",mode:"raise",text:"BASIL",font:"sans",bold:true,italic:false}]
+    },
+    cable_tag: {
+      title:"snap_on_cable_tag",
+      base:{builder:"cable_tag",shape:"rounded_rect",w:40,h:16,t:2.8,cable_d:5.0,color:"#0284C7",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:32,h:9,rot:0,z_h:0.8,color:"#FFFFFF",mode:"raise",text:"USB-C",font:"sans",bold:true,italic:false}]
+    },
+    trinket_dish: {
+      title:"monogram_trinket_dish",
+      base:{builder:"trinket_dish",shape:"circle",w:104,h:104,t:3.0,box_depth:15,dish_style:"scalloped",color:"#F5F0EB",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:48,h:28,rot:0,z_h:0.8,color:"#D4AF37",mode:"raise",text:"M & L",font:"serif",bold:true,italic:false}]
+    },
+    drink_charm: {
+      title:"wine_glass_charm_stirrer",
+      base:{builder:"drink_charm",shape:"pill",w:46,h:24,t:2.4,drink_mode:"glass_charm",stem_d:8.5,stick_len:145,color:"#D4AF37",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:34,h:12,rot:0,z_h:0.8,color:"#0F172A",mode:"raise",text:"CLARA",font:"script",bold:true,italic:false}]
+    },
+    tracker_case: {
+      title:"airtag_tracker_keychain_case",
+      base:{builder:"tracker_case",shape:"circle",w:38,h:38,t:2.8,tracker_d:32.3,tracker_h:8.2,wall:2.8,color:"#0F172A",print_mode:"raised",accessory:"none"},
+      layers:[{id:mkId(),type:"text",x:0,y:0,w:24,h:10,rot:0,z_h:0.8,color:"#38BDF8",mode:"raise",text:"KEYS",font:"sans",bold:true,italic:false}]
+    },
     kc_font_contour: {
       title:"font_contour_keychain",
       base:{builder:"plaque",shape:"auto_contour",contour_margin:3.6,w:84,h:30,t:3.2,corner_r:8,border_rim:false,rim_h:1.0,print_mode:"raised",color:"#0F172A",accessory:"none"},
@@ -5657,6 +7510,20 @@ function renderInspector(){
       cookie_cutter: "🍪 Monochrome 2-Piece: Cutter Blade + Fondant Stamp",
       paper_embosser: "📜 Monochrome 2-Piece: Male + Female Dies",
       rubber_stamp: "🖋️ Monochrome Auto-Mirrored Stamp + Handle",
+      concentric_fidget: "🌀 Concentric Passthrough Fidget Keychain (PIP)",
+      pen_holder: "✏️ Custom Name Pen Holder / Desk Organizer",
+      sliding_puzzle: "🧩 Sliding Tile Puzzle (Print-in-Place)",
+      tumbler_tag: "🥤 Tumbler Nameplate + Matching Straw Topper",
+      clog_charm: "👟 Clog / Croc Charm (Parametric Pin)",
+      pet_collar_slide: "🐾 Silent Slide-On Pet Collar Tag (10–25mm)",
+      carabiner_keychain: "🧗 Carabiner Name Keychain (PIP Spring Gate)",
+      phone_stand: "📱 Corporate Desk Phone Stand / Dock",
+      lip_balm_holder: "💄 Lip Balm Holder Keychain (Parametric Tube)",
+      garden_stake: "🌿 Garden & Herb Plant Stake",
+      cable_tag: "🔌 Snap-On Cable ID Tag (3–10mm)",
+      trinket_dish: "💍 Monogram Valet / Trinket Dish",
+      drink_charm: "🥂 Wine Glass Charm & Drink Stirrer",
+      tracker_case: "📍 AirTag / SmartTag Keychain Case",
     };
 
     const shapeOpts = isCake ? `
@@ -5778,13 +7645,13 @@ function renderInspector(){
       <div class="sec-h"><span>⚙️ ${tr("base_settings")}</span></div>
       <div style="font-size:10.5px;font-weight:700;color:#38bdf8;background:#0ea5e918;border:1px solid #0ea5e944;border-radius:6px;padding:5px 8px;">${modeBadges[bld] || "🎨 Custom 3D"}</div>
       ${kcStyleHtml}
-      ${(bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion" || bld === "layered_shape" || bld === "music_plaque") ? (() => {
+      ${(["spinning_gear","flexi_name","dual_illusion","layered_shape","music_plaque","pen_holder","sliding_puzzle","tumbler_tag","clog_charm","pet_collar_slide","carabiner_keychain","phone_stand","lip_balm_holder","garden_stake","cable_tag","trinket_dish","drink_charm","tracker_case"].includes(bld)) ? (() => {
         const tl = (scene.layers || []).find(x => !x.hidden && x.type === "text") || null;
         const ql = (scene.layers || []).find(x => !x.hidden && x.type === "qr") || null;
         const tl2 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1] || null;
         return `
         ${tl ? `<div class="fld"><label>${bld === "dual_illusion" ? tr("first_name") : (bld === "music_plaque" ? tr("song_title") : tr("custom_name"))}</label><input type="text" id="v4MainName" value="${(tl.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
-        ${bld === "music_plaque" && tl2 ? `<div class="fld"><label>${tr("artist_sub")}</label><input type="text" id="v4SubName" value="${(tl2.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
+        ${(bld === "music_plaque" || bld === "pet_collar_slide") && tl2 ? `<div class="fld"><label>${bld === "pet_collar_slide" ? "Phone / Subtitle" : tr("artist_sub")}</label><input type="text" id="v4SubName" value="${(tl2.text||'').replace(/"/g,'&quot;')}"></div>` : ""}
         ${bld === "music_plaque" ? `<div class="fld"><label>${tr("plaque_mode")}</label><select id="bPlaqueMode"><option value="music" ${(b.plaque_mode||"music")==="music"?"selected":""}>Music Player Plaque</option><option value="wifi" ${b.plaque_mode==="wifi"?"selected":""}>Wi-Fi Network Sign (No Player)</option></select></div>` : ""}
         ${bld === "music_plaque" && (b.plaque_mode || "music") === "wifi" ? `
           <div class="g2">
@@ -5794,7 +7661,7 @@ function renderInspector(){
           <div class="fld"><label>${tr("wifi_sec")}</label><select id="bWifiSec"><option value="WPA" ${(b.wifi_sec||"WPA")==="WPA"?"selected":""}>WPA / WPA2 / WPA3</option><option value="WEP" ${b.wifi_sec==="WEP"?"selected":""}>WEP</option><option value="nopass" ${b.wifi_sec==="nopass"?"selected":""}>Open (No Password)</option></select></div>
         ` : (bld === "music_plaque" && ql ? `<div class="fld"><label>${tr("qr_url")}</label><input type="text" id="v4QrTxt" value="${(ql.qr_text||'').replace(/"/g,'&quot;')}"></div>` : "")}
         ${tl ? `<div class="g2">
-          <div class="fld"><label>${tr("font_style")}</label><input type="text" id="v4FontQ" placeholder="${tr("font_search_ph")}" style="margin-bottom:3px;font-size:11px;padding:3px 6px;"><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
+          <div class="fld"><label>${tr("font_style")}</label><input type="text" id="v4FontQ" placeholder="Search fonts..." style="margin-bottom:3px;font-size:11px;padding:3px 6px;"><select id="v4FontSel"><option value="impact" ${!tl.font_id && tl.font==="impact"?"selected":""}>Chunky Bold</option><option value="sans" ${!tl.font_id && tl.font==="sans"?"selected":""}>Modern Sans</option><option value="serif" ${!tl.font_id && tl.font==="serif"?"selected":""}>Slab Serif</option><option value="script" ${!tl.font_id && tl.font==="script"?"selected":""}>Script / Cursive</option><option value="mono" ${!tl.font_id && tl.font==="mono"?"selected":""}>Tech / Mono</option>${_customFontOptgroup(tl.font_id)}</select></div>
           <div class="fld"><label>${tr("letter_col")}</label><input type="color" id="v4LetCol" value="${tl.color||'#FFFFFF'}"></div>
         </div>
         <div class="g2" style="align-items:center;">
@@ -5846,18 +7713,18 @@ function renderInspector(){
         </div>
       ` : ""}
       <div id="swapGuideBox" class="swap-strip" style="display:none;"></div>
-      ${bld !== "paracord_beads" ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>${tr("base_shape")}</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">${tr("sticker_out")}</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
+      ${(bld !== "paracord_beads" && !["concentric_fidget","pen_holder","sliding_puzzle","tumbler_tag","clog_charm","pet_collar_slide","carabiner_keychain","phone_stand","lip_balm_holder","garden_stake","cable_tag","trinket_dish","drink_charm","tracker_case"].includes(bld)) ? `<div class="fld"><label style="display:flex;justify-content:space-between;align-items:center;"><span>${tr("base_shape")}</span><button type="button" class="tbtn" id="btnQuickContour" style="padding:1px 6px;font-size:9.5px;">${tr("sticker_out")}</button></label><select id="b_shape">${shapeOpts}</select></div>` : ""}
       <div class="g3">
         <div class="fld"><label>${tr("width")}</label><input type="number" id="b_w" min="20" max="240" value="${b.w}"></div>
         <div class="fld"><label>${tr("height")}</label><input type="number" id="b_h" min="20" max="240" value="${b.h}"></div>
         <div class="fld"><label>${tr("thick")}</label><input type="number" id="b_t" min="1.2" max="20" step="0.2" value="${b.t}"></div>
       </div>
       ${extraNumHtml}
-      <div class="g3">
+      ${["concentric_fidget","pen_holder","sliding_puzzle","tumbler_tag","clog_charm","pet_collar_slide","carabiner_keychain","phone_stand","lip_balm_holder","garden_stake","cable_tag","trinket_dish","drink_charm","tracker_case"].includes(bld) ? `<div class="fld"><label>${tr("base_col")}</label><input type="color" id="b_col" value="${b.color}"></div>` : `<div class="g3">
         <div class="fld"><label>${tr("corner_r")}</label><input type="number" id="b_cr" min="0" max="40" value="${b.corner_r}"></div>
         <div class="fld"><label>${tr("bevel_mm")}</label><input type="number" id="b_bevel" min="0" max="1.5" step="0.1" value="${b.bevel_mm || 0}"></div>
         ${isMono ? `<div class="fld"><label>${tr("geom_lbl")}</label><div style="padding:5px 7px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#94a3b8;font-size:11px;">${tr("one_color")}</div></div>` : `<div class="fld"><label>${tr("base_col")}</label><input type="color" id="b_col" value="${b.color}"></div>`}
-      </div>
+      </div>`}
       ${printModeHtml}
       ${accHtml}
       ${rimHtml}
@@ -5966,6 +7833,86 @@ function renderInspector(){
     const _tl = (scene.layers || []).find(x => !x.hidden && x.type === "text");
     const _tl2 = (scene.layers || []).filter(x => !x.hidden && x.type === "text")[1];
     const _ql = (scene.layers || []).find(x => !x.hidden && x.type === "qr");
+    
+    // v5.0 Dual-Sided Back Text + Specific Parametric Controls
+    const v5Wrap = document.createElement("div");
+    v5Wrap.style.cssText = "margin-top:8px;padding:7px 8px;border-radius:7px;border:1px solid var(--bd);background:rgba(14,165,233,0.06);display:flex;flex-direction:column;gap:6px;";
+    let v5Html = `<div style="font-size:10.5px;font-weight:700;color:#38bdf8;">✨ v5.0 Commercial Options</div>`;
+    const _hasImgLyr = (scene.layers || []).some(x => !x.hidden && x.type === "image");
+    const _inlineArtBtns = `<div class="g2" style="margin-top:2px;"><button type="button" class="tbtn" id="v5BtnAIArt" style="justify-content:center;background:linear-gradient(135deg,#0284c7,#7c3aed);color:#fff;border-color:#38bdf8;font-weight:700;">✨ Generate AI Art</button><button type="button" class="tbtn" id="v5BtnUpImg" style="justify-content:center;">🖼️ Upload PNG/SVG</button></div>${_hasImgLyr ? '<div style="font-size:10.5px;color:#34d399;font-weight:600;">✓ Custom artwork loaded (replace anytime above)</div>' : '<div style="font-size:10.5px;color:#94a3b8;">Generate with AI or upload a PNG/SVG silhouette.</div>'}`;
+    if (bld === "concentric_fidget") {
+      v5Html += `<div class="g2"><div><label>Shape</label><select id="v5_fshape"><option value="cat">Cat Head</option><option value="paw">Paw / Flower</option><option value="heart">Heart</option><option value="star">Star</option><option value="hexagon">Hexagon</option><option value="custom_art">AI / Uploaded Art</option></select></div><div><label>Rings (4–7)</label><input type="number" id="v5_frings" min="4" max="7" value="${b.fidget_rings||6}"></div></div><label class="chk"><input type="checkbox" id="v5_fmcol" ${b.multicolor_rings?"checked":""}> Multicolor Alternating Rings</label>`;
+      if ((b.fidget_shape || "cat") === "custom_art") v5Html += _inlineArtBtns;
+    } else if (bld === "pen_holder") {
+      v5Html += `<div class="g2"><div><label>Slots (2–5)</label><input type="number" id="v5_slots" min="2" max="5" value="${b.slots||3}"></div><div><label>Height (mm)</label><input type="number" id="v5_bh" min="50" max="110" value="${b.box_depth||72}"></div></div>`;
+    } else if (bld === "sliding_puzzle") {
+      v5Html += `<div class="g2"><div><label>Cols (3–4)</label><input type="number" id="v5_pcols" min="3" max="4" value="${b.puzzle_cols||3}"></div><div><label>Rows (3–4)</label><input type="number" id="v5_prows" min="3" max="4" value="${b.puzzle_rows||4}"></div></div>` + _inlineArtBtns;
+    } else if (bld === "tumbler_tag") {
+      v5Html += `<div class="g2"><div><label>Cup Size</label><select id="v5_tsz"><option value="40oz">40 oz (82×35)</option><option value="30oz">30 oz (74×32)</option></select></div><div><label>Straw Ø (mm)</label><input type="number" id="v5_sd" step="0.2" min="7" max="14" value="${b.straw_d||10.6}"></div></div><div><label>Straw Topper Shape</label><select id="v5_tshape"><option value="heart">Heart</option><option value="star">Star</option><option value="cloud">Flower / Cloud</option><option value="hexagon">Hexagon</option><option value="circle">Circle Badge</option><option value="shield">Crown / Shield</option><option value="none">None (Nameplate Only)</option></select></div>`;
+    } else if (bld === "pet_collar_slide") {
+      v5Html += `<div class="g2"><div><label>Collar W (mm)</label><input type="number" id="v5_cw" min="10" max="28" value="${b.collar_w||20}"></div><div><label>Strap Gap</label><input type="number" id="v5_st" step="0.2" min="2.8" max="5.5" value="${b.strap_t||3.6}"></div></div>`;
+    } else if (bld === "lip_balm_holder") {
+      v5Html += `<div class="g2"><div><label>Tube Ø (mm)</label><input type="number" id="v5_td" step="0.2" min="14" max="24" value="${b.tube_d||16.2}"></div><div><label>Height (mm)</label><input type="number" id="v5_bh" min="40" max="68" value="${b.box_depth||52}"></div></div>`;
+    } else if (bld === "cable_tag") {
+      v5Html += `<div><label>Cable Ø (mm, 3–10.5)</label><input type="number" id="v5_cd" step="0.2" min="3" max="10.5" value="${b.cable_d||5.0}"></div>`;
+    } else if (bld === "trinket_dish") {
+      v5Html += `<div><label>Dish Style</label><select id="v5_dstyle"><option value="scalloped">Scalloped Boutique</option><option value="circle">Minimal Round</option><option value="hexagon">Modern Hexagon</option></select></div>`;
+    } else if (bld === "drink_charm") {
+      v5Html += `<div class="g2"><div><label>Party Mode</label><select id="v5_dmode"><option value="glass_charm">Stem C-Clip (Flex)</option><option value="rim_clip">Glass Rim / Foot Clip</option><option value="stirrer">Drink Stirrer (145mm)</option></select></div><div><label>Stem Ø (mm)</label><input type="number" id="v5_stemd" step="0.5" min="7" max="13" value="${b.stem_d||9.5}"></div></div>`;
+    } else if (bld === "tracker_case") {
+      v5Html += `<div class="g2"><div><label>Tracker Ø (mm)</label><input type="number" id="v5_trd" step="0.1" min="28" max="42" value="${b.tracker_d||32.3}"></div><div><label>Height (mm)</label><input type="number" id="v5_trh" step="0.1" min="6.5" max="12" value="${b.tracker_h||8.2}"></div></div>`;
+    }
+    const _dualAllowed = ["plaque","layered_shape","tumbler_tag","carabiner_keychain","garden_stake","cable_tag","drink_charm"].includes(bld);
+    if (_dualAllowed) {
+      v5Html += `<label class="chk"><input type="checkbox" id="v5_dual" ${b.dual_sided?"checked":""}> Dual-Sided Back Text (PEI Mirrored)</label>`;
+    }
+    if (_dualAllowed && b.dual_sided) {
+      v5Html += `<div class="g2"><div><label>Back Text / Phone</label><input type="text" id="v5_btxt" value="${(b.back_text||"").replace(/"/g,'&quot;')}" placeholder="555-0199 / @shop"></div><div><label>Back Color</label><input type="color" id="v5_bcol" value="${b.back_color||"#FFFFFF"}"></div></div>`;
+    }
+    v5Wrap.innerHTML = v5Html;
+    box.appendChild(v5Wrap);
+    const _bv5 = (id, fn) => { const el = document.getElementById(id); if (el) el.onchange = el.oninput = fn; };
+    const _setSel = (id, val) => { const el = document.getElementById(id); if (el && val) el.value = val; };
+    _setSel("v5_fshape", b.fidget_shape); _setSel("v5_tsz", b.tumbler_size); _setSel("v5_tshape", b.topper_shape || "heart"); _setSel("v5_dstyle", b.dish_style); _setSel("v5_dmode", b.drink_mode);
+    _bv5("v5_fshape", e => { b.fidget_shape = e.target.value; renderInspector(); scheduleLive3D(80); });
+    const _bV5AI = v5Wrap.querySelector("#v5BtnAIArt");
+    if (_bV5AI) _bV5AI.onclick = () => { const b0 = document.getElementById("btnOpenAIStudio"); if (b0) b0.click(); };
+    const _bV5Up = v5Wrap.querySelector("#v5BtnUpImg");
+    if (_bV5Up) _bV5Up.onclick = () => {
+      const u0 = document.getElementById("imgUpload");
+      if (!u0) return;
+      let tgt = (scene.layers || []).find(l => l.type === "image");
+      if (!tgt) {
+        if (bld === "sliding_puzzle") scene.layers = (scene.layers || []).filter(l => !(l.type === "icon" && l.icon === "star"));
+        tgt = {id:mkId(), type:"image", x:0, y:bld==="sliding_puzzle"?-5:0, w:bld==="sliding_puzzle"?56:28, h:bld==="sliding_puzzle"?56:28, rot:0, z_h:bld==="sliding_puzzle"?0.6:1.0, color:"#FFFFFF", mode:"raise", img_colors:4, img_rembg:true, img_bgtol:18};
+        scene.layers.push(tgt);
+      }
+      pendingImgTargetId = tgt.id;
+      u0.value = "";
+      u0.click();
+    };
+    _bv5("v5_frings", e => { b.fidget_rings = Number(e.target.value)||5; scheduleLive3D(80); });
+    _bv5("v5_fmcol", e => { b.multicolor_rings = !!e.target.checked; scheduleLive3D(80); });
+    _bv5("v5_slots", e => { b.slots = Number(e.target.value)||3; scheduleLive3D(80); });
+    _bv5("v5_bh", e => { b.box_depth = Number(e.target.value)||72; scheduleLive3D(80); });
+    _bv5("v5_pcols", e => { b.puzzle_cols = Number(e.target.value)||3; scheduleLive3D(80); });
+    _bv5("v5_prows", e => { b.puzzle_rows = Number(e.target.value)||4; scheduleLive3D(80); });
+    _bv5("v5_tsz", e => { b.tumbler_size = e.target.value; b.w = e.target.value==="30oz"?74:82; b.h = e.target.value==="30oz"?32:35; scheduleLive3D(80); });
+    _bv5("v5_sd", e => { b.straw_d = Number(e.target.value)||10.6; scheduleLive3D(80); });
+    _bv5("v5_tshape", e => { b.topper_shape = e.target.value; scheduleLive3D(80); });
+    _bv5("v5_cw", e => { b.collar_w = Number(e.target.value)||20; scheduleLive3D(80); });
+    _bv5("v5_st", e => { b.strap_t = Number(e.target.value)||3.6; scheduleLive3D(80); });
+    _bv5("v5_td", e => { b.tube_d = Number(e.target.value)||16.2; scheduleLive3D(80); });
+    _bv5("v5_cd", e => { b.cable_d = Number(e.target.value)||5.0; scheduleLive3D(80); });
+    _bv5("v5_dstyle", e => { b.dish_style = e.target.value; scheduleLive3D(80); });
+    _bv5("v5_dmode", e => { b.drink_mode = e.target.value; scheduleLive3D(80); });
+    _bv5("v5_stemd", e => { b.stem_d = Number(e.target.value)||9.5; scheduleLive3D(80); });
+    _bv5("v5_trd", e => { b.tracker_d = Number(e.target.value)||32.3; scheduleLive3D(80); });
+    _bv5("v5_trh", e => { b.tracker_h = Number(e.target.value)||8.2; scheduleLive3D(80); });
+    _bv5("v5_dual", e => { b.dual_sided = !!e.target.checked; if (b.dual_sided && !b.back_text) b.back_text = "@SEVENLABS3D"; renderInspector(); scheduleLive3D(80); });
+    _bv5("v5_btxt", e => { b.back_text = e.target.value; scheduleLive3D(120); });
+    _bv5("v5_bcol", e => { b.back_color = e.target.value; scheduleLive3D(80); });
+
     const _elMN = box.querySelector("#v4MainName");
     if (_elMN && _tl) {
       const applyMN = () => { _tl.text = _elMN.value || "ORCA"; renderLayersList(); drawStage(); updateEstimator(); scheduleLive3D(220); };
@@ -6069,7 +8016,7 @@ function renderInspector(){
       <div class="fld"><label>${tr("txt_multi")}</label><textarea id="e_txt" rows="2"></textarea></div>
       <div class="g2">
         <div class="fld"><label>${tr("font_lbl")}</label>
-          <input type="text" id="e_font_q" placeholder="${tr("font_search_ph")}" style="margin-bottom:3px;font-size:11px;padding:3px 6px;">
+          <input type="text" id="e_font_q" placeholder="Search fonts..." style="margin-bottom:3px;font-size:11px;padding:3px 6px;">
           <select id="e_font"><option value="sans">Bold Sans</option><option value="impact">Impact Display</option><option value="serif">Classic Serif</option><option value="mono">Tech Mono</option><option value="script">Brush Script</option>${_customFontOptgroup(l.font_id)}</select>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px;justify-content:center;padding-top:10px;">
@@ -6303,6 +8250,20 @@ const BUILDER_ALLOWED_ADD = {
   box_case: ["text", "image", "qr", "icon", "shape", "hole"],
   standup_3d: ["text", "image", "icon", "shape"],
   bubble_puffy: ["text", "image", "icon", "shape", "loop", "hole"],
+  concentric_fidget: ["image", "icon"],
+  pen_holder: ["text", "image", "icon", "shape"],
+  sliding_puzzle: ["text", "image", "icon", "shape"],
+  tumbler_tag: ["text", "image", "icon", "shape"],
+  clog_charm: ["text", "image", "icon", "shape"],
+  pet_collar_slide: ["text"],
+  carabiner_keychain: ["text"],
+  phone_stand: ["text", "image", "icon", "shape"],
+  lip_balm_holder: ["text"],
+  garden_stake: ["text", "image", "icon", "shape"],
+  cable_tag: ["text"],
+  trinket_dish: ["text", "image", "icon", "shape"],
+  drink_charm: ["text", "image", "icon", "shape"],
+  tracker_case: ["text", "image", "icon", "shape"],
   plaque: ["text", "image", "qr", "icon", "shape", "loop", "hole", "nfc"],
 };
 
@@ -6331,6 +8292,8 @@ function updateSidebarCapabilities(){
     btn.disabled = !ok;
     btn.title = ok ? "" : "Not applicable for this 3D template";
   });
+  const _aiBtn = document.getElementById("btnOpenAIStudio");
+  if (_aiBtn) { const _aiOk = allowSet.has("image"); _aiBtn.disabled = !_aiOk; _aiBtn.style.opacity = _aiOk ? "1" : "0.38"; _aiBtn.title = _aiOk ? "Generate AI Art" : "Not applicable for this 3D template"; }
   const isParamOnly = (bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion");
   const hi = document.getElementById("hudInfo");
   if (hi) {
@@ -6432,8 +8395,8 @@ document.querySelectorAll(".addbtn").forEach(btn => {
     let lyr = null;
     if (t === "text") lyr = {id:mkId(),type:"text",x:0,y:0,w:46,h:14,rot:0,z_h:0.8,color:"#38BDF8",mode:defMode,text:"HELLO 3D",font:"sans",bold:true,italic:false};
     else if (t === "qr") lyr = {id:mkId(),type:"qr",x:0,y:0,w:32,h:32,rot:0,z_h:0.8,color:"#F8FAFC",mode:defMode,qr_text:"https://orcaslicer.com"};
-    else if (t === "icon") lyr = {id:mkId(),type:"icon",x:0,y:0,w:16,h:16,rot:0,z_h:0.8,color:"#F59E0B",mode:defMode,icon:"heart"};
-    else if (t === "shape") lyr = {id:mkId(),type:"shape",x:0,y:0,w:18,h:18,rot:0,z_h:1.0,color:"#38BDF8",mode:defMode,shape:"circle",through:true};
+    else if (t === "icon") { const _isPH = (scene.base && scene.base.builder === "pen_holder"); lyr = {id:mkId(),type:"icon",x:0,y:_isPH?20:0,w:_isPH?18:16,h:_isPH?18:16,rot:0,z_h:_isPH?3.6:0.8,color:"#F59E0B",mode:defMode,icon:"heart"}; }
+    else if (t === "shape") { const _isPH = (scene.base && scene.base.builder === "pen_holder"); lyr = {id:mkId(),type:"shape",x:0,y:_isPH?20:0,w:18,h:18,rot:0,z_h:_isPH?3.6:1.0,color:"#38BDF8",mode:defMode,shape:"circle",through:true}; }
     else if (t === "loop") lyr = {id:mkId(),type:"loop",x:-(scene.base.w*0.5 + 4),y:0,w:10.4,h:10.4,rot:0,z_h:scene.base.t,color:scene.base.color,mode:"raise",od:10.4,id_mm:4.8};
     else if (t === "hole") lyr = {id:mkId(),type:"hole",x:-(scene.base.w*0.35),y:0,w:5.0,h:5.0,rot:0,diam:5.0,rim_od:0,through:true,depth:2.0,color:"#EF4444",mode:"cut"};
     else if (t === "nfc") lyr = {id:mkId(),type:"nfc",x:0,y:0,w:25.6,h:25.6,rot:0,z_h:0.8,color:"#F59E0B",mode:"cut",preset:"nfc_25_recess",custom_diam:25.6,custom_depth:1.2,embedded:false};
@@ -6655,7 +8618,7 @@ window.addEventListener("keydown", ev => {
 });
 
 // Topbar & Export Bindings
-const _isV4Param3D = (sc) => sc && sc.base && ["spinning_gear","flexi_name","dual_illusion","layered_shape","music_plaque"].includes(sc.base.builder);
+const _isV4Param3D = (sc) => sc && sc.base && ["spinning_gear","flexi_name","dual_illusion","layered_shape","music_plaque","concentric_fidget","pen_holder","sliding_puzzle","tumbler_tag","clog_charm","pet_collar_slide","carabiner_keychain","phone_stand","lip_balm_holder","garden_stake","cable_tag","trinket_dish","drink_charm","tracker_case"].includes(sc.base.builder);
 document.getElementById("tplSel").onchange = e => { pushUndo(); scene = makeTemplate(e.target.value); selId = null; syncAllQRs(); refreshAll(); if (_isV4Param3D(scene)) setViewMode("3d"); else if (viewMode === "3d") request3DPreview(); };
 document.getElementById("btnUndo").onclick = doUndo;
 document.getElementById("btnRedo").onclick = doRedo;
@@ -7016,7 +8979,21 @@ function _tickSpin(){
 
 // Unified Template Gallery Catalog (26 templates)
 const GAL_ITEMS = [
-  {id:"spinning_gear", cat:"viral", tag:"NEW v4.0 · PIP", name:"Spinning Gear Name Keychain", desc:"Meshing involute gears on 45° V-groove print-in-place spindles."},
+  {id:"concentric_fidget", cat:"v5", tag:"NEW v5.0 · PIP", name:"Concentric Passthrough Fidget", desc:"Print-in-place telescoping fidget keychain (Cat/Paw/Heart/AI art, NO-AMS)."},
+  {id:"pen_holder", cat:"v5", tag:"NEW v5.0 · Desk", name:"Custom Name Pen Holder", desc:"Multi-slot desk organizer with bold 3D name fused on front."},
+  {id:"sliding_puzzle", cat:"v5", tag:"NEW v5.0 · PIP", name:"Sliding Tile Puzzle (3×4)", desc:"Print-in-place movable tile puzzle with custom image, AI art or text."},
+  {id:"tumbler_tag", cat:"v5", tag:"NEW v5.0 · Viral", name:"Tumbler Nameplate + Straw Topper", desc:"Parametric 30oz/40oz cup lid nameplate + matching straw topper."},
+  {id:"clog_charm", cat:"v5", tag:"NEW v5.0 · Fast", name:"Clog / Croc Charm", desc:"Parametric sandal pin charm (~3g PLA, 8 min print) for names & AI mascots."},
+  {id:"pet_collar_slide", cat:"v5", tag:"NEW v5.0 · Pet", name:"Silent Slide-On Pet Collar Tag", desc:"Slides onto 10-25mm collars with zero jingling rings."},
+  {id:"carabiner_keychain", cat:"v5", tag:"NEW v5.0 · PIP", name:"Carabiner Name Keychain", desc:"One-piece print-in-place spring carabiner with raised name."},
+  {id:"phone_stand", cat:"v5", tag:"NEW v5.0 · B2B", name:"Corporate Desk Phone Stand", desc:"65° angled phone dock with cable pass-through & custom logo/name."},
+  {id:"lip_balm_holder", cat:"v5", tag:"NEW v5.0 · Gift", name:"Lip Balm Holder Keychain", desc:"Parametric 14-24mm tube sleeve with thumb hole & custom name."},
+  {id:"garden_stake", cat:"v5", tag:"NEW v5.0 · Batch", name:"Garden & Herb Plant Stake", desc:"Reinforced pointed plant marker ideal for 60-item Batch kits."},
+  {id:"cable_tag", cat:"v5", tag:"NEW v5.0 · Batch", name:"Snap-On Cable ID Tag", desc:"3-10mm C-clip cable label for USB-C, chargers & HDMI kits."},
+  {id:"trinket_dish", cat:"v5", tag:"NEW v5.0 · Home", name:"Monogram Valet / Trinket Dish", desc:"Scalloped, round or hex shallow dish with custom monogram."},
+  {id:"drink_charm", cat:"v5", tag:"NEW v5.0 · Party", name:"Wine Glass Charm & Stirrer", desc:"Clip-on glass charm or drink stirrer built for wedding/party Batch 60."},
+  {id:"tracker_case", cat:"v5", tag:"NEW v5.0 · Tech", name:"AirTag / SmartTag Keychain Case", desc:"Verified Ø32.3mm snap pocket + acoustic vent + custom front cap."},
+  {id:"spinning_gear", cat:"viral", tag:"v4.0 · PIP", name:"Spinning Gear Name Keychain", desc:"Meshing involute gears on 45° V-groove print-in-place spindles."},
   {id:"flexi_name", cat:"viral", tag:"NEW v4.0 · PIP", name:"Flexi Articulated Name Keychain", desc:"Print-in-place hinged name tiles that bend and fidget."},
   {id:"dual_illusion", cat:"viral", tag:"NEW v4.0 · 3D", name:"Dual Name Illusion (Ambigram)", desc:"Reads Name A from +45° and Name B from -45°."},
   {id:"layered_flower", cat:"keychain", tag:"NEW v4.0 · 3-Color", name:"Layered Flower Name Keychain", desc:"Boutique 3-layer floral halo keychain with raised name."},
@@ -7060,6 +9037,171 @@ function renderGallery(cat){
     };
   });
 }
+
+
+// === v5.0 Multi-AI Art Studio & 1-Click Client Proof PNG ===
+let _v5AiStyle = "mascot";
+let _v5LastAiImg = null;
+let _v5ProofBg = "dark";
+
+function renderAILibrary(items){
+  const g = document.getElementById("aiLibGrid");
+  if (!g) return;
+  if (!items || !items.length) {
+    g.innerHTML = '<div style="grid-column:1/-1;font-size:10.5px;color:#64748b;">No saved AI artworks yet. Generate one above!</div>';
+    return;
+  }
+  g.innerHTML = items.map(it => `<div style="position:relative;border:1px solid var(--bd);border-radius:6px;padding:3px;background:#fff;cursor:pointer;" title="${it.label}" data-libid="${it.id}"><img src="data:image/png;base64,${it.thumb_b64}" style="width:100%;height:56px;object-fit:contain;display:block;"><button type="button" data-delid="${it.id}" style="position:absolute;top:2px;right:2px;background:#ef4444;color:#fff;border:none;border-radius:50%;width:16px;height:16px;min-width:16px;padding:0;font-size:10px;cursor:pointer;display:flex;align-items:center;justify-content:center;line-height:1;">×</button></div>`).join("");
+  g.querySelectorAll("[data-libid]").forEach(card => {
+    card.onclick = e => {
+      if (e.target && e.target.dataset && e.target.dataset.delid) return;
+      sendMsg({action:"ai_library_use", item_id: card.dataset.libid});
+    };
+  });
+  g.querySelectorAll("[data-delid]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      sendMsg({action:"ai_library_delete", item_id: btn.dataset.delid});
+    };
+  });
+}
+
+function renderClientProofCanvas(){
+  const pc = document.getElementById("proofCanvas");
+  const s3 = document.getElementById("stage3d");
+  if (!pc || !s3) return;
+  const ctx = pc.getContext("2d");
+  const W = pc.width, H = pc.height;
+  // Studio backdrop
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  if (_v5ProofBg === "marble") {
+    grad.addColorStop(0, "#f8fafc"); grad.addColorStop(0.5, "#e2e8f0"); grad.addColorStop(1, "#f1f5f9");
+  } else if (_v5ProofBg === "oak") {
+    grad.addColorStop(0, "#d6b588"); grad.addColorStop(0.5, "#c29b68"); grad.addColorStop(1, "#a67c52");
+  } else if (_v5ProofBg === "pastel") {
+    grad.addColorStop(0, "#fce7f3"); grad.addColorStop(0.5, "#fbcfe8"); grad.addColorStop(1, "#e0e7ff");
+  } else {
+    grad.addColorStop(0, "#0f172a"); grad.addColorStop(0.5, "#1e293b"); grad.addColorStop(1, "#020617");
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+  // Subtle studio spotlight
+  const rg = ctx.createRadialGradient(W*0.5, H*0.46, 30, W*0.5, H*0.5, W*0.55);
+  rg.addColorStop(0, "rgba(255,255,255,0.22)"); rg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+  // Composite 3D WebGL stage centered
+  const pad = 44;
+  const scale = Math.min((W - pad*2) / s3.width, (H - pad*2 - 36) / s3.height);
+  const dw = s3.width * scale, dh = s3.height * scale;
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.35)"; ctx.shadowBlur = 24; ctx.shadowOffsetY = 10;
+  ctx.drawImage(s3, (W - dw)*0.5, (H - dh)*0.5 - 12, dw, dh);
+  ctx.restore();
+  // Spec footer badge
+  const dimTxt = (document.getElementById("hudDim") || {}).textContent || "";
+  const titleTxt = (scene && scene.title ? scene.title.replace(/_/g, " ").toUpperCase() : "CUSTOM 3D DESIGN");
+  ctx.fillStyle = _v5ProofBg === "dark" ? "rgba(15,23,42,0.82)" : "rgba(255,255,255,0.86)";
+  ctx.fillRect(24, H - 48, W - 48, 32);
+  ctx.fillStyle = _v5ProofBg === "dark" ? "#f8fafc" : "#0f172a";
+  ctx.font = "700 13px system-ui, sans-serif";
+  ctx.fillText("CLIENT PROOF · " + titleTxt, 38, H - 27);
+  ctx.font = "600 12px system-ui, sans-serif";
+  ctx.fillStyle = _v5ProofBg === "dark" ? "#38bdf8" : "#0284c7";
+  ctx.fillText(dimTxt, W - 210, H - 27);
+}
+
+(function initV5UI(){
+  const btnAI = document.getElementById("btnOpenAIStudio");
+  const btnCloseAI = document.getElementById("btnCloseAI");
+  if (btnAI) btnAI.onclick = () => {
+    document.getElementById("aiStudioModal").classList.add("show");
+    sendMsg({action:"ai_library_list"});
+  };
+  if (btnCloseAI) btnCloseAI.onclick = () => document.getElementById("aiStudioModal").classList.remove("show");
+  document.querySelectorAll("#aiStyleBar button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#aiStyleBar button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      _v5AiStyle = b.dataset.aistyle || "mascot";
+    };
+  });
+  const btnRunAI = document.getElementById("btnRunAIGen");
+  if (btnRunAI) btnRunAI.onclick = () => {
+    const p = (document.getElementById("aiPromptInp").value || "").trim() || "cute smiling cat mascot emblem";
+    document.getElementById("aiStatusTxt").textContent = "Generating AI artwork...";
+    sendMsg({action:"ai_generate", prompt: p, ai_style: _v5AiStyle, img_colors: 4});
+  };
+  const btnI2I = document.getElementById("btnAIImg2Img");
+  const inpSrc = document.getElementById("aiSrcUpload");
+  if (btnI2I && inpSrc) {
+    btnI2I.onclick = () => inpSrc.click();
+    inpSrc.onchange = () => {
+      const f = inpSrc.files && inpSrc.files[0]; if (!f) return;
+      const fr = new FileReader();
+      fr.onload = () => {
+        const p = (document.getElementById("aiPromptInp").value || "").trim() || "clean 3D printable vector emblem";
+        document.getElementById("aiStatusTxt").textContent = "Restyling photo to vector (Img2Img)...";
+        sendMsg({action:"ai_generate", prompt: p, ai_style: _v5AiStyle, source_png_b64: String(fr.result||""), img_colors: 4});
+      };
+      fr.readAsDataURL(f);
+      inpSrc.value = "";
+    };
+  }
+  function _insertLastAiArt(isMono){
+    if (!_v5LastAiImg) return;
+    pushUndo();
+    const _ab = (scene.base && scene.base.builder) || "plaque";
+    if (_ab === "concentric_fidget") { scene.base.fidget_shape = "custom_art"; scene.layers = scene.layers.filter(l => l.type !== "image" && l.type !== "icon"); }
+    if (_ab === "sliding_puzzle") {
+      scene.layers = scene.layers.filter(l => !(l.type === "icon" && l.icon === "star"));
+    }
+    const nl = {
+      id:mkId(), type:"image",
+      x:0, y:_ab==="pen_holder"?20:(_ab==="sliding_puzzle"?-5:0),
+      w:_ab==="sliding_puzzle"?56:(_ab==="pen_holder"?24:Math.max(12, Math.min(36, Math.round(Math.min(Number(scene.base.w||28), Number(scene.base.h||28)) * 0.76)))),
+      h:_ab==="sliding_puzzle"?56:(_ab==="pen_holder"?24:Math.max(12, Math.min(36, Math.round(Math.min(Number(scene.base.w||28), Number(scene.base.h||28)) * 0.76)))),
+      rot:0, z_h:_ab==="pen_holder"?3.6:(_ab==="sliding_puzzle"?0.6:1.0),
+      color:isMono?"#0F172A":"#FFFFFF", mode:"raise",
+      img_id:_v5LastAiImg.img_id, img_colors:isMono?1:4, img_rembg:true, img_bgtol:18
+    };
+    scene.layers.push(nl);
+    selId = (_ab === "concentric_fidget") ? null : nl.id;
+    document.getElementById("aiStudioModal").classList.remove("show");
+    refreshAll();
+  }
+  const btnIns = document.getElementById("btnInsertAILayer");
+  if (btnIns) btnIns.onclick = () => _insertLastAiArt(false);
+  const btnInsMono = document.getElementById("btnInsertAIMono");
+  if (btnInsMono) btnInsMono.onclick = () => _insertLastAiArt(true);
+
+  // Client Proof Modal
+  const btnPr = document.getElementById("btnProofModal");
+  const btnClPr = document.getElementById("btnCloseProof");
+  if (btnPr) btnPr.onclick = () => {
+    if (typeof draw3DStage === "function") draw3DStage();
+    renderClientProofCanvas();
+    document.getElementById("proofModal").classList.add("show");
+  };
+  if (btnClPr) btnClPr.onclick = () => document.getElementById("proofModal").classList.remove("show");
+  document.querySelectorAll("#proofBgBar button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#proofBgBar button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      _v5ProofBg = b.dataset.pbg || "dark";
+      renderClientProofCanvas();
+    };
+  });
+  const btnDlPr = document.getElementById("btnDownloadProof");
+  if (btnDlPr) btnDlPr.onclick = () => {
+    const pc = document.getElementById("proofCanvas");
+    if (!pc) return;
+    const a = document.createElement("a");
+    a.href = pc.toDataURL("image/png");
+    a.download = (scene && scene.title ? scene.title : "customizer") + "_client_proof.png";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    showToast("<b>Client Proof PNG Downloaded!</b>");
+  };
+})();
 
 (function initV4UI(){
   const btnGal = document.getElementById("btnGalleryModal");
@@ -7165,14 +9307,91 @@ function screenToWorldXY3D(px, py, zPlane){
 function _isLayerMovable3D(l){
   if (!l || l.hidden) return false;
   const bld = (scene && scene.base && scene.base.builder) || "plaque";
-  if (bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion") return false;
+  if (bld === "spinning_gear" || bld === "flexi_name" || bld === "dual_illusion" || bld === "concentric_fidget") return false;
   return true;
+}
+
+function _layerSurfacePlane3D(l){
+  const b = (scene && scene.base) || {};
+  const bld = b.builder || "plaque";
+  if (bld === "pen_holder") {
+    const d = Math.max(40, Math.min(85, Number(b.h || 54)));
+    const ht = Math.max(50, Math.min(110, Number(b.box_depth || 72)));
+    const rawZh = Number((l && l.z_h) || 2.8);
+    const zh = (l && l.type !== "text" && rawZh <= 1.2) ? 3.8 : Math.max(1.6, Math.min(8.0, rawZh));
+    const frontYMid = -d * 0.5 * (1.0 - 0.08 * 0.50);
+    return {
+      upright: true,
+      O: [0, frontYMid - zh - 0.45, ht * 0.50],
+      R: [1, 0, 0],
+      U: [0, (d * 0.04) / Math.max(1, ht), 1],
+    };
+  }
+  if (bld === "phone_stand") {
+    const d = Math.max(72, Math.min(115, Number(b.h || 86)));
+    const bh = Math.max(85, Math.min(135, Number(b.box_depth || 104)));
+    const wall = 4.4;
+    const sAlong = bh * 0.62;
+    const ang = 25 * Math.PI / 180;
+    return {
+      upright: true,
+      O: [0, -d * 0.10 + sAlong * Math.sin(ang) - (wall * 0.5 + 2.2) * Math.cos(ang), wall * 0.6 + sAlong * Math.cos(ang) + (wall * 0.5 + 2.2) * Math.sin(ang)],
+      R: [1, 0, 0],
+      U: [0, Math.sin(ang), Math.cos(ang)],
+    };
+  }
+  if (bld === "lip_balm_holder") {
+    const innerD = Math.max(14, Math.min(24, Number(b.tube_d || 16.2)));
+    const wall = Math.max(2.0, Math.min(3.5, Number(b.wall || 2.4)));
+    const ht = Math.max(40, Math.min(68, Number(b.box_depth || 52)));
+    return {
+      upright: true,
+      O: [0, -(innerD * 0.5 + wall) - 2.6, ht * 0.50],
+      R: [1, 0, 0],
+      U: [0, 0, 1],
+    };
+  }
+  return null;
+}
+
+function _planeToWorld3D(pl, u, v){
+  return [
+    pl.O[0] + u * pl.R[0] + v * pl.U[0],
+    pl.O[1] + u * pl.R[1] + v * pl.U[1],
+    pl.O[2] + u * pl.R[2] + v * pl.U[2],
+  ];
+}
+
+function _screenToPlaneUV3D(px, py, pl){
+  if (!_camProj || !pl) return null;
+  const p = _camProj;
+  const a00 = p.m00 * pl.R[0] + p.m10 * pl.R[1] + p.m20 * pl.R[2];
+  const a01 = p.m00 * pl.U[0] + p.m10 * pl.U[1] + p.m20 * pl.U[2];
+  const a10 = p.m01 * pl.R[0] + p.m11 * pl.R[1] + p.m21 * pl.R[2];
+  const a11 = p.m01 * pl.U[0] + p.m11 * pl.U[1] + p.m21 * pl.U[2];
+  const det = a00 * a11 - a01 * a10;
+  if (Math.abs(det) < 1e-7) return null;
+  const ndcX = (px / p.W) * 2.0 - 1.0;
+  const ndcY = 1.0 - (py / p.H) * 2.0;
+  const ox = p.m00 * pl.O[0] + p.m10 * pl.O[1] + p.m20 * pl.O[2] + p.tx;
+  const oy = p.m01 * pl.O[0] + p.m11 * pl.O[1] + p.m21 * pl.O[2] + p.ty;
+  const rx = ndcX - ox, ry = ndcY - oy;
+  return [(a11 * rx - a01 * ry) / det, (-a10 * rx + a00 * ry) / det];
+}
+
+function _ptToScreenOnLayer(pt2, g){
+  if (g.plane) {
+    const w3 = _planeToWorld3D(g.plane, pt2[0], pt2[1]);
+    return worldToScreen3D(w3[0], w3[1], w3[2]);
+  }
+  return worldToScreen3D(pt2[0], pt2[1], g.z);
 }
 
 function _layerCornersWorld(l){
   const hw = Math.max(4, Number(l.w || 16)) * 0.5;
   const hh = Math.max(4, Number(l.h || 10)) * 0.5;
-  const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+  const pl = _layerSurfacePlane3D(l);
+  const {ox: ox3, oy: oy3, mx} = pl ? {ox: 0, oy: 0, mx: 1} : _layerTransform3D();
   const rad = -((Number(l.rot || 0)) * mx * Math.PI / 180);
   const ca = Math.cos(rad), sa = Math.sin(rad);
   const lx = Number(l.x || 0) * mx + ox3, ly = Number(l.y || 0) + oy3;
@@ -7183,6 +9402,7 @@ function _layerCornersWorld(l){
     rotDot: rotPt(0, hh + Math.max(5.5, hh * 0.35)),
     center: [lx, ly],
     z: _layerZPlane(l),
+    plane: pl,
   };
 }
 
@@ -7208,12 +9428,14 @@ function draw3DOverlay(){
     ctx.strokeStyle = "#38bdf8";
     ctx.lineWidth = 1.4;
     ctx.setLineDash([5, 4]);
+    const _sgPl = _layerSurfacePlane3D(scene.layers.find(x => x.id === selId));
+    const _sgPt = (u, v) => _sgPl ? (w => worldToScreen3D(w[0], w[1], w[2]))(_planeToWorld3D(_sgPl, u, v)) : worldToScreen3D(u, v, zg);
     if (_snapGuides3D.x) {
-      const a = worldToScreen3D(0, -bh, zg), b = worldToScreen3D(0, bh, zg);
+      const a = _sgPt(0, -bh), b = _sgPt(0, bh);
       if (a && b) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
     }
     if (_snapGuides3D.y) {
-      const a = worldToScreen3D(-bw, 0, zg), b = worldToScreen3D(bw, 0, zg);
+      const a = _sgPt(-bw, 0), b = _sgPt(bw, 0);
       if (a && b) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
     }
     ctx.restore();
@@ -7224,7 +9446,7 @@ function draw3DOverlay(){
     scene.layers.forEach(ml => {
       if (ml.id === selId || ml.id === hover3dId || !_isLayerMovable3D(ml)) return;
       const g = _layerCornersWorld(ml);
-      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+      const pts = g.corners.map(c => _ptToScreenOnLayer(c, g));
       if (pts.every(Boolean)) {
         ctx.save();
         ctx.strokeStyle = isLight ? "rgba(2,132,199,0.28)" : "rgba(56,189,248,0.28)";
@@ -7245,7 +9467,7 @@ function draw3DOverlay(){
     const hl = scene.layers.find(l => l.id === hover3dId);
     if (_isLayerMovable3D(hl)) {
       const g = _layerCornersWorld(hl);
-      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+      const pts = g.corners.map(c => _ptToScreenOnLayer(c, g));
       if (pts.every(Boolean)) {
         ctx.save();
         ctx.strokeStyle = isLight ? "rgba(2,132,199,0.75)" : "rgba(56,189,248,0.75)";
@@ -7266,10 +9488,10 @@ function draw3DOverlay(){
     const sl = scene.layers.find(l => l.id === selId);
     if (_isLayerMovable3D(sl)) {
       const g = _layerCornersWorld(sl);
-      const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
-      const tm = worldToScreen3D(g.topMid[0], g.topMid[1], g.z);
-      const rd = worldToScreen3D(g.rotDot[0], g.rotDot[1], g.z);
-      const ct = worldToScreen3D(g.center[0], g.center[1], g.z);
+      const pts = g.corners.map(c => _ptToScreenOnLayer(c, g));
+      const tm = _ptToScreenOnLayer(g.topMid, g);
+      const rd = _ptToScreenOnLayer(g.rotDot, g);
+      const ct = _ptToScreenOnLayer(g.center, g);
       if (pts.every(Boolean)) {
         ctx.save();
         ctx.fillStyle = "rgba(56,189,248,0.10)";
@@ -7332,9 +9554,10 @@ function draw3DOverlay(){
 
   function _hitBody3D(l, px, py){
     if (!_isLayerMovable3D(l)) return false;
-    const wpt = screenToWorldXY3D(px, py, _layerZPlane(l));
+    const pl = _layerSurfacePlane3D(l);
+    const wpt = pl ? _screenToPlaneUV3D(px, py, pl) : screenToWorldXY3D(px, py, _layerZPlane(l));
     if (!wpt) return false;
-    const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+    const {ox: ox3, oy: oy3, mx} = pl ? {ox: 0, oy: 0, mx: 1} : _layerTransform3D();
     const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
     const rad = (Number(l.rot || 0)) * Math.PI / 180;
     const ca = Math.cos(rad), sa = Math.sin(rad);
@@ -7352,11 +9575,11 @@ function draw3DOverlay(){
       const sl = scene.layers.find(l => l.id === selId);
       if (_isLayerMovable3D(sl)) {
         const g = _layerCornersWorld(sl);
-        const rd = worldToScreen3D(g.rotDot[0], g.rotDot[1], g.z);
+        const rd = _ptToScreenOnLayer(g.rotDot, g);
         if (rd && Math.hypot(px - rd[0], py - rd[1]) <= 11) return {mode: "rotate", layer: sl};
-        const ctr = worldToScreen3D(g.center[0], g.center[1], g.z);
+        const ctr = _ptToScreenOnLayer(g.center, g);
         const dCtr = ctr ? Math.hypot(px - ctr[0], py - ctr[1]) : 999;
-        const pts = g.corners.map(c => worldToScreen3D(c[0], c[1], g.z));
+        const pts = g.corners.map(c => _ptToScreenOnLayer(c, g));
         const isSmall = (sl.type === "loop" || sl.type === "hole" || (Number(sl.w || 16) <= 16 && Number(sl.h || 10) <= 16));
         const cRad = isSmall ? 6.5 : 10.5;
         for (let i = 0; i < pts.length; i++) {
@@ -7397,11 +9620,13 @@ function draw3DOverlay(){
       const l = hit.layer;
       if (selId !== l.id) { selId = l.id; renderInspector(); renderLayersList(); }
       const zP = _layerZPlane(l);
-      const wpt = screenToWorldXY3D(px, py, zP) || [Number(l.x || 0), Number(l.y || 0)];
+      const pl = _layerSurfacePlane3D(l);
+      const wpt = (pl ? _screenToPlaneUV3D(px, py, pl) : screenToWorldXY3D(px, py, zP)) || [Number(l.x || 0), Number(l.y || 0)];
       drag3 = {
         mode: hit.mode,
         layer: l,
         zP,
+        plane: pl,
         startWX: wpt[0], startWY: wpt[1],
         origX: Number(l.x || 0), origY: Number(l.y || 0),
         origW: Number(l.w || 16), origH: Number(l.h || 10),
@@ -7436,12 +9661,12 @@ function draw3DOverlay(){
     }
 
     const l = drag3.layer;
-    const wpt = screenToWorldXY3D(px, py, drag3.zP);
+    const wpt = drag3.plane ? _screenToPlaneUV3D(px, py, drag3.plane) : screenToWorldXY3D(px, py, drag3.zP);
     if (!wpt) return;
     drag3.moved = true;
 
     if (drag3.mode === "move") {
-      const {mx} = _layerTransform3D();
+      const {mx} = drag3.plane ? {mx: 1} : _layerTransform3D();
       let nx = drag3.origX + (wpt[0] - drag3.startWX) * mx;
       let ny = drag3.origY + (wpt[1] - drag3.startWY);
       _snapGuides3D = {x: false, y: false};
@@ -7454,7 +9679,7 @@ function draw3DOverlay(){
       if (l.auto_dock) l.auto_dock = false;
       _drag3Hud = `X: ${l.x.toFixed(1)}  Y: ${l.y.toFixed(1)} mm`;
     } else if (drag3.mode === "resize") {
-      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+      const {ox: ox3, oy: oy3, mx} = drag3.plane ? {ox: 0, oy: 0, mx: 1} : _layerTransform3D();
       const dx = (wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, dy = wpt[1] - (Number(l.y || 0) + oy3);
       const rad = (Number(l.rot || 0)) * Math.PI / 180;
       const ca = Math.cos(rad), sa = Math.sin(rad);
@@ -7470,7 +9695,7 @@ function draw3DOverlay(){
       }
       _drag3Hud = `${l.w.toFixed(1)} × ${l.h.toFixed(1)} mm`;
     } else if (drag3.mode === "rotate") {
-      const {ox: ox3, oy: oy3, mx} = _layerTransform3D();
+      const {ox: ox3, oy: oy3, mx} = drag3.plane ? {ox: 0, oy: 0, mx: 1} : _layerTransform3D();
       let deg = Math.atan2((wpt[0] - (Number(l.x || 0) * mx + ox3)) * mx, wpt[1] - (Number(l.y || 0) + oy3)) * 180 / Math.PI;
       if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
       l.rot = Math.round(deg);
@@ -7747,11 +9972,37 @@ ls.onchange = () => applyLang(ls.value);
 function onHostMessage(raw){
   let d = raw; if (typeof raw === "string") { try { d = JSON.parse(raw); } catch(e){ return; } }
   if (!d) return;
+  if (d.type === "ai_art_ready" && d.ok) {
+    const bin = atob(d.prev_b64); const arr = new Uint8ClampedArray(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const c = document.createElement("canvas"); c.width = d.pw; c.height = d.ph;
+    c.getContext("2d").putImageData(new ImageData(arr, d.pw, d.ph), 0, 0);
+    imgPrevCache[d.img_id] = c;
+    _v5LastAiImg = d;
+    const row = document.getElementById("aiPreviewRow");
+    const im = document.getElementById("aiPrevImg");
+    const pb = document.getElementById("aiProvBadge");
+    if (row) row.style.display = "flex";
+    if (im && d.png_b64) im.src = "data:image/png;base64," + d.png_b64;
+    if (pb) pb.textContent = "Ready · " + (d.provider || "AI") + " (" + (d.palette ? d.palette.length : 4) + " colors)";
+    const st = document.getElementById("aiStatusTxt"); if (st) st.textContent = "✅ Artwork ready!";
+    if (d.library) renderAILibrary(d.library);
+    return;
+  }
+  if (d.type === "ai_library_ready" && d.ok) {
+    if (d.library) renderAILibrary(d.library);
+    return;
+  }
+  if (d.type === "error") {
+    const _ast = document.getElementById("aiStatusTxt");
+    const _am = document.getElementById("aiStudioModal");
+    if (_ast && _am && _am.classList.contains("show")) _ast.textContent = "⚠️ " + (d.message || "AI generation failed");
+  }
   if (d.type === "qr_ready" && d.ok) {
     qrCache[d.layer_id] = {size: d.size, rows: d.rows};
     drawStage();
     schedule3DRebuild(60);
-  } else if (d.type === "img_ready" && d.ok && d.prev_b64) {
+  } else if (d.type === "img_ready" && d.ok && d.prev_b64) { if (scene && scene.base && scene.base.builder === "concentric_fidget") { scene.base.fidget_shape = "custom_art"; selId = null; }
     const bin = atob(d.prev_b64); const arr = new Uint8ClampedArray(bin.length);
     for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
     const c = document.createElement("canvas"); c.width = d.pw; c.height = d.ph;
@@ -7883,7 +10134,7 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 # 8. Native Adaptive Configuration Page (v4.3.0 — 7 Languages + Custom Export Folder)
 # =============================================================================
 CONFIG_UI_V3_HTML = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v4.3.0 Settings</title>
+<html lang="en"><head><meta charset="utf-8"><title>Orca Customizer Studio v5.0.0 Settings</title>
 <style>
 :root{
   --bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#64748b;
@@ -7922,7 +10173,7 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
 <body>
 <div class="card">
   <div class="hdr">
-    <h1>Orca Customizer Studio <span class="pill">v4.3.0 · Pro Ecosystem</span></h1>
+    <h1>Orca Customizer Studio <span class="pill">v5.0.0 · 40 Templates + AI</span></h1>
   </div>
   <div class="sub" id="lbl_sub">100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d</div>
   <div class="grid">
@@ -7970,12 +10221,160 @@ input[type="color"]{width:100%;height:30px;border:1px solid var(--inp-bd);border
     </div>
     <div class="hint" id="lbl_exp_hint">Leave unchecked to use the standard browser/OrcaSlicer download dialog.</div>
   </div>
-  <div class="note" id="lbl_note">
+  <div class="exp-box" style="margin-top:8px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <div style="font-size:12px;font-weight:700;color:var(--pri);">✨ Multi-AI Art Studio Settings</div>
+      <span id="cfg_save_badge" style="font-size:11px;font-weight:700;color:#10b981;opacity:0;transition:opacity .2s;">✅ Saved!</span>
+    </div>
+    <div class="fld">
+      <label>AI Provider</label>
+      <select id="cfg_ai_provider">
+        <option value="cloudflare">Cloudflare Workers AI (Free Tier — Recommended)</option>
+        <option value="pollinations">Pollinations AI (gen.pollinations.ai)</option>
+        <option value="gemini">Google Gemini Image</option>
+        <option value="openai">OpenAI Image (gpt-image-1)</option>
+        <option value="huggingface">Hugging Face Inference</option>
+        <option value="ollama">Local Ollama (100% Private)</option>
+      </select>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="cloudflare" style="display:flex;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Cloudflare Account ID</label><input type="text" id="cfg_cf_account_id" placeholder="32-char Cloudflare Account ID"></div>
+        <div class="fld"><label>Cloudflare API Token</label><input type="password" id="cfg_cf_api_token" placeholder="Workers AI API Token"></div>
+      </div>
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Text → Image Model</label><input type="text" id="cfg_cf_model" placeholder="@cf/black-forest-labs/flux-1-schnell"></div>
+        <div class="fld"><label>Photo → Vector (Img2Img) Model</label><input type="text" id="cfg_cf_img2img_model" placeholder="@cf/black-forest-labs/flux-2-klein-4b"></div>
+      </div>
+      <div class="hint">Free tier (~170–230 images/day, 10,000 Neurons/day, no credit card required).</div>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="pollinations" style="display:none;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Pollinations API Key</label><input type="password" id="cfg_pollinations_key" placeholder="Optional API key (gen.pollinations.ai)"></div>
+        <div class="fld"><label>Model</label><input type="text" id="cfg_pollinations_model" placeholder="flux"></div>
+      </div>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="gemini" style="display:none;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Google Gemini API Key</label><input type="password" id="cfg_gemini_key" placeholder="AIza..."></div>
+        <div class="fld"><label>Model</label><input type="text" id="cfg_gemini_model" placeholder="gemini-2.5-flash-image"></div>
+      </div>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="openai" style="display:none;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>OpenAI API Key</label><input type="password" id="cfg_openai_key" placeholder="sk-..."></div>
+        <div class="fld"><label>Model</label><input type="text" id="cfg_openai_model" placeholder="gpt-image-1"></div>
+      </div>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="huggingface" style="display:none;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Hugging Face Token</label><input type="password" id="cfg_hf_token" placeholder="hf_..."></div>
+        <div class="fld"><label>Model</label><input type="text" id="cfg_hf_model" placeholder="black-forest-labs/FLUX.1-schnell"></div>
+      </div>
+    </div>
+
+    <div class="ai-prov-pane" data-prov="ollama" style="display:none;flex-direction:column;gap:7px;">
+      <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:0;">
+        <div class="fld"><label>Local Ollama URL</label><input type="text" id="cfg_ollama_url" placeholder="http://localhost:11434"></div>
+        <div class="fld"><label>Ollama Image Model</label><input type="text" id="cfg_ollama_model" placeholder="x/flux2-klein:4b"></div>
+      </div>
+      <div class="hint">100% private local generation on your own GPU via Ollama.</div>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;">
+      <button type="button" id="btnSaveCfgAll" style="background:var(--pri);color:#fff;border:none;border-radius:6px;padding:6px 14px;font-size:12px;font-weight:700;cursor:pointer;">💾 Save Settings</button>
+    </div>
+  </div>
+  <div class="note\" id="lbl_note">
     All geometry is generated 100% offline inside OrcaSlicer using <b>manifold3d</b>, <b>shapely</b>, <b>contourpy</b>, <b>segno</b> &amp; <b>fonttools</b> (0 open edges).
   </div>
 </div>
 <script>
 const INIT_CFG = __INIT_CFG__;
+const _V5_AI_KEYS = [
+  "ai_provider","cf_account_id","cf_api_token","cf_model","cf_img2img_model",
+  "pollinations_key","pollinations_model","gemini_key","gemini_model",
+  "openai_key","openai_model","hf_token","hf_model","ollama_url","ollama_model"
+];
+function _showActiveProviderPane(){
+  const p = (document.getElementById("cfg_ai_provider")||{}).value || "cloudflare";
+  document.querySelectorAll(".ai-prov-pane").forEach(el => {
+    el.style.display = (el.getAttribute("data-prov") === p) ? "flex" : "none";
+  });
+}
+function _saveAllV5Cfg(showFlash){
+  const payload = {
+    ui_theme: (document.getElementById("cfg_theme")||{}).value || "auto",
+    ui_language: (document.getElementById("cfg_lang")||{}).value || "auto",
+    default_base_thickness: parseFloat((document.getElementById("cfg_thick")||{}).value) || 3.2,
+    default_base_color: (document.getElementById("cfg_bcol")||{}).value || "#0F172A",
+    default_accent_color: (document.getElementById("cfg_acol")||{}).value || "#38BDF8",
+    export_mode: (document.getElementById("cfg_exp_custom")||{}).checked ? "custom_dir" : "download",
+    custom_export_dir: ((document.getElementById("cfg_exp_dir")||{}).value || "").trim(),
+  };
+  _V5_AI_KEYS.forEach(k => {
+    const el = document.getElementById("cfg_" + k);
+    if (el) payload[k] = (el.value || "").trim();
+  });
+  let savedOk = false;
+  try {
+    if (window.orca && typeof window.orca.saveConfig === "function") {
+      window.orca.saveConfig(payload);
+      savedOk = true;
+    }
+    if (window.orca && typeof window.orca.postMessage === "function") {
+      window.orca.postMessage(JSON.stringify(Object.assign({action: "save_config"}, payload)));
+      savedOk = true;
+    }
+  } catch (e) {
+    const b = document.getElementById("cfg_save_badge");
+    if (b) { b.style.color = "#ef4444"; b.textContent = "Error: " + e; b.style.opacity = "1"; }
+    return;
+  }
+  if (showFlash) {
+    const b = document.getElementById("cfg_save_badge");
+    if (b) {
+      b.style.color = "#10b981";
+      b.textContent = savedOk ? "✅ Configuration saved!" : "✅ Saved locally!";
+      b.style.opacity = "1";
+      clearTimeout(window._svT);
+      window._svT = setTimeout(() => { b.style.opacity = "0"; }, 2600);
+    }
+  }
+}
+function _bindV5AiCfg(){
+  let merged = Object.assign({}, INIT_CFG);
+  try {
+    if (window.orca && typeof window.orca.getConfig === "function") {
+      const raw = window.orca.getConfig();
+      const parsed = (typeof raw === "string") ? JSON.parse(raw || "{}") : (raw || {});
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string") { if (v.trim() || !(merged[k] || "").trim()) merged[k] = v; }
+        else if (v !== undefined && v !== null) merged[k] = v;
+      }
+    }
+  } catch (e) {}
+  if (merged.ui_theme) document.getElementById("cfg_theme").value = merged.ui_theme;
+  if (merged.ui_language) document.getElementById("cfg_lang").value = merged.ui_language;
+  if (merged.custom_export_dir) document.getElementById("cfg_exp_dir").value = merged.custom_export_dir;
+  if (merged.export_mode) document.getElementById("cfg_exp_custom").checked = (merged.export_mode === "custom_dir");
+  _V5_AI_KEYS.forEach(k => {
+    const el = document.getElementById("cfg_" + k);
+    if (el && merged[k] !== undefined) el.value = String(merged[k]);
+  });
+  _showActiveProviderPane();
+  const provSel = document.getElementById("cfg_ai_provider");
+  if (provSel) provSel.addEventListener("change", () => { _showActiveProviderPane(); });
+  const btn = document.getElementById("btnSaveCfgAll");
+  if (btn) btn.addEventListener("click", () => _saveAllV5Cfg(true));
+}
+setTimeout(_bindV5AiCfg, 30);
+
 const CFG_I18N = {
   en:{sub:"100% Offline Visual Drag-and-Drop 3D Studio by @sevenlabs3d",theme:"Config Theme",lang:"Interface Language",thick:"Default Thickness (mm)",bcol:"Default Base Color",acol:"Default Accent Color",exp_chk:"Save exported .3MF / .STL files directly to a custom folder (optional)",exp_dir:"Custom Export Folder Path",exp_hint:"Leave unchecked to use the standard browser/OrcaSlicer download dialog.",tauto:"Auto (Follow System/Orca)",tlight:"Light Mode",tdark:"Dark Mode",lauto:"Auto (OrcaSlicer)"},
   pt:{sub:"Estúdio 3D Visual 100% Offline por @sevenlabs3d",theme:"Tema da Interface",lang:"Idioma da Interface",thick:"Espessura Padrão (mm)",bcol:"Cor Padrão da Base",acol:"Cor de Destaque Padrão",exp_chk:"Salvar arquivos .3MF / .STL direto em uma pasta personalizada (opcional)",exp_dir:"Pasta de Exportação Personalizada",exp_hint:"Deixe desmarcado para usar o salvamento padrão do OrcaSlicer/navegador.",tauto:"Auto (Seguir Sistema/Orca)",tlight:"Modo Claro",tdark:"Modo Escuro",lauto:"Auto (OrcaSlicer)"},
@@ -8045,6 +10444,21 @@ document.getElementById("cfg_exp_dir").addEventListener("input", emitCfg);
 
 
 _DEFAULT_V3_CFG: Dict[str, Any] = {
+    "ai_provider": "cloudflare",
+    "cf_account_id": "",
+    "cf_api_token": "",
+    "cf_model": "@cf/black-forest-labs/flux-1-schnell",
+    "cf_img2img_model": "@cf/black-forest-labs/flux-2-klein-4b",
+    "pollinations_key": "",
+    "pollinations_model": "flux",
+    "gemini_key": "",
+    "gemini_model": "gemini-2.5-flash-image",
+    "openai_key": "",
+    "openai_model": "gpt-image-1",
+    "hf_token": "",
+    "hf_model": "black-forest-labs/FLUX.1-schnell",
+    "ollama_url": "http://localhost:11434",
+    "ollama_model": "x/flux2-klein:4b",
     "ui_theme": "auto",
     "ui_language": "auto",
     "default_base_thickness": 3.2,
@@ -8056,6 +10470,36 @@ _DEFAULT_V3_CFG: Dict[str, Any] = {
 _CFG_FILE_PATH = os.path.join(os.path.expanduser("~"), ".orca_customizer_studio_cfg.json")
 
 
+_BOUND_CAPS: List[Any] = []
+
+def _orca_global_cfg_path() -> Optional[pathlib.Path]:
+    cands: List[pathlib.Path] = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cands.append(pathlib.Path(appdata) / "OrcaSlicer" / "orca_plugins" / "config.json")
+    home = pathlib.Path(os.path.expanduser("~"))
+    cands.extend([
+        home / ".config" / "OrcaSlicer" / "orca_plugins" / "config.json",
+        home / "Library" / "Application Support" / "OrcaSlicer" / "orca_plugins" / "config.json",
+    ])
+    for c in cands:
+        try:
+            if c.is_file():
+                return c
+        except Exception:
+            continue
+    return None
+
+def _merge_v5_cfg(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+    for k, v in src.items():
+        if k not in _DEFAULT_V3_CFG:
+            continue
+        if isinstance(v, str):
+            if v.strip() or not str(dst.get(k) or "").strip():
+                dst[k] = v.strip()
+        elif v is not None:
+            dst[k] = v
+
 def _load_v3_cfg() -> Dict[str, Any]:
     cfg = dict(_DEFAULT_V3_CFG)
     try:
@@ -8063,11 +10507,32 @@ def _load_v3_cfg() -> Dict[str, Any]:
             with open(_CFG_FILE_PATH, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if isinstance(raw, dict):
-                for k in _DEFAULT_V3_CFG:
-                    if k in raw:
-                        cfg[k] = raw[k]
+                _merge_v5_cfg(cfg, raw)
     except Exception:
         pass
+    try:
+        gpath = _orca_global_cfg_path()
+        if gpath and gpath.is_file():
+            raw = json.loads(gpath.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    kl = str(k).lower()
+                    if "customizer_studio" in kl or "customizer studio" in kl:
+                        payload = v.get("config") if isinstance(v, dict) and isinstance(v.get("config"), dict) else v
+                        if isinstance(payload, dict):
+                            _merge_v5_cfg(cfg, payload)
+    except Exception:
+        pass
+    for cap in list(_BOUND_CAPS):
+        try:
+            if hasattr(cap, "get_config"):
+                rs = cap.get_config()
+                if isinstance(rs, str) and rs.strip():
+                    p = json.loads(rs)
+                    if isinstance(p, dict):
+                        _merge_v5_cfg(cfg, p)
+        except Exception:
+            pass
     return cfg
 
 
@@ -8104,6 +10569,7 @@ class OrcaCustomizerPageCapability(_PagesBase):
     def has_config_ui(self) -> bool: return True
     def get_default_config(self) -> Dict[str, Any]: return dict(_DEFAULT_V3_CFG)
     def get_config_ui(self) -> str:
+        if self not in _BOUND_CAPS: _BOUND_CAPS.append(self)
         return _render_config_ui_html()
     def get_ui(self) -> str: return CustomizerV3Controller.render_html()
     def get_html(self) -> str: return self.get_ui()
@@ -8121,6 +10587,7 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
     def has_config_ui(self) -> bool: return True
     def get_default_config(self) -> Dict[str, Any]: return dict(_DEFAULT_V3_CFG)
     def get_config_ui(self) -> str:
+        if self not in _BOUND_CAPS: _BOUND_CAPS.append(self)
         return _render_config_ui_html()
     def on_message(self, raw: Any) -> None:
         d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
@@ -8132,13 +10599,14 @@ class OrcaCustomizerScriptCapability(_ScriptBase):
             _run_self_test()
             return None
         CustomizerV3Controller.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Customizer Studio v4.3.0 ready.")
+        return orca.ExecutionResult.success("Orca Customizer Studio v5.0.0 ready.")
 
 
 if orca and hasattr(orca, "plugin"):
     @orca.plugin
     class OrcaCustomizerStudioPlugin(_PluginBase):
         def register_capabilities(self) -> None:
+            _declare_plugin_permissions()
             orca.register_capability(OrcaCustomizerScriptCapability)
             orca.register_capability(OrcaCustomizerPageCapability)
 

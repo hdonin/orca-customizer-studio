@@ -1,5 +1,27 @@
 # Changelog
 
+## [5.0.0] - 2027-01-01
+
+### Added
+- **14 New Commercial & Print-in-Place 3D Templates (40 Templates Total):**
+  - Concentric Passthrough Fidget Keychain (PIP) with 4–7 rings, 5 built-in silhouettes, custom AI/PNG/SVG silhouette mode, and optional alternating multicolor rings.
+  - Custom Name Pen & Desk Holder with wrapped raised text and direct 3D surface placement for icons and AI emblems.
+  - Sliding Tile Puzzle (3×3, 3×4, 4×4 PIP) with custom header text, icons, and full multicolor or monocolor artwork across the tiles.
+  - Tumbler Nameplate (30/40 oz) + 7-Shape Straw Topper (`Heart`, `Star`, `Cloud`, `Hexagon`, `Circle`, `Shield`, `None`) with precision `11.0 mm` straw hole and slim `1.8 mm` topper wall.
+  - Clog / Croc Charm with parametric snap-in shoe pin (`12 mm` disc, `5.8 × 3.5 mm` stem) and auto-sized artwork fit.
+  - Carabiner Name Keychain (PIP) with single-piece compliant leaf-spring gate, thumb pad, catch tip, and `1.1 mm` air gap.
+  - Wine Glass Charm & Drink Stirrer with slim-flex Stem C-Clip (`7–13 mm`), universal zero-flex Glass Rim/Foot Clip, and centered Drink Stirrer medallion.
+  - Silent Slide-On Pet Collar Tag (`10–25 mm` straps), Snap-On Cable ID Tag, AirTag 1 & 2 Keychain Case (`32.3 × 8.2 mm` pocket), Monogram Trinket Dish, Custom Lip Balm Holder, Tilted Name Phone Stand, and Botanical Garden Plant Stake.
+- **Built-in Multi-AI Art Studio (6 Providers + Photo → Vector):** Integrated Cloudflare Workers AI (free tier FLUX.1-schnell & FLUX.2 Klein 4B Img2Img), Pollinations, Google Gemini, OpenAI, Hugging Face, and Local Ollama with both **Insert (Multicolor)** and **Insert (Monocolor)** modes plus a persistent **My Art Library**.
+- **True 3D Surface-Plane Gizmo:** Click and drag directly on flat, upright, and tilted 3D surfaces to move, resize, and rotate text, icons, shapes, and artwork with 1:1 WYSIWYG alignment.
+- **Commercial Production Tools:** 60-item multi-column Batch `.3MF` generator with MaxRects-BSSF auto-nesting, 1-Click Client Proof PNG export, and Dual-Sided PEI Mirrored mode.
+- **Native `Plugins → Configuration` Panel:** Manage AI provider API keys, Auto-Save, and custom export folders natively inside OrcaSlicer.
+
+### Fixed
+- **Deleted Layer Persistence:** Deleting text layers on flat templates no longer auto-recreates the default text layer on re-render.
+- **Concentric Fidget Upload & Silhouette Flow:** Uploading PNG/SVG or generating AI art now automatically switches the fidget silhouette to `custom_art` without overlaying a floating sticker mesh.
+- **True Multi-Color Auto-Crop Vectorization:** Automatically trims image whitespace to exact `W × H` mm dimensions and extrudes each quantized color into its own watertight 3D part.
+
 ## [4.3.0] - 2026-12-27
 
 ### Added
