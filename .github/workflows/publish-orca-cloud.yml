@@ -26,7 +26,7 @@ jobs:
           node-version: "20"
       - name: Run plugin self-test & CI Guards
         run: |
-          python -m pip install --upgrade pip numpy "lxml>=6.2.1" "fonttools>=4.69.1" "manifold3d<4" shapely
+          python -m pip install --upgrade pip numpy pillow "lxml>=6.2.1" "fonttools>=4.69.1" "manifold3d<4" shapely
           python -m py_compile "$PLUGIN_FILE"
           python "$PLUGIN_FILE"
           python - << 'PY'
@@ -38,6 +38,8 @@ jobs:
               src = f.read()
           assert "@orca.plugin" in src
           assert "orjson" not in src.lower() and "rectpack" not in src.lower()
+          with open("orca-cloud.md", "r", encoding="utf-8") as df:
+              assert "![" not in df.read(), "orca-cloud.md must not contain Markdown images!"
           scripts = re.findall(r"<script[^>]*>(.*?)</script>", src, flags=re.S)
           for i, sc in enumerate(scripts, 1):
               with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
